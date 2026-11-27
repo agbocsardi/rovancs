@@ -77,7 +77,7 @@ async function readPackageVersion(): Promise<string> {
       // try next
     }
   }
-  return "0.1.0";
+  return "0.1.1";
 }
 
 function parseArgs(argv: string[]): ParsedCli {
