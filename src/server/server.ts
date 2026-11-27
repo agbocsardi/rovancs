@@ -904,9 +904,9 @@ export async function startSessionServer(
                     throw err;
                   }
                 });
-                savedOnDiskPaths.delete(edit.path);
-                savedPaths.push(edit.path);
               }
+              savedOnDiskPaths.delete(edit.path);
+              savedPaths.push(edit.path);
               continue;
             }
             if (currentDisk === edit.content) {

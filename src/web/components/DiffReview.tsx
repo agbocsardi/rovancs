@@ -74,8 +74,11 @@ export function DiffReview({
   }, [filePath, fromRev, toRev]);
 
   // On reverse ranges (working -> rev) a rename's working-tree path is `oldPath`.
+  // Ignore a stale diff from the previously selected file while the new one loads.
   const workingPath =
-    fromRev === "working" ? (diffData?.oldPath ?? filePath) : filePath;
+    fromRev === "working" && diffData?.path === filePath
+      ? (diffData.oldPath ?? filePath)
+      : filePath;
   const draftContent = workingPath ? getDirtyDraft(workingPath) : undefined;
 
   const effectiveOldContent = useMemo(() => {
