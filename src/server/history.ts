@@ -201,7 +201,7 @@ async function canonicalizeAllowingMissing(
       stat = await fs.lstat(next);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") {
+      if (code === "ENOENT" || code === "ENOTDIR") {
         missingTail = true;
         current = next;
         continue;
@@ -240,17 +240,11 @@ async function canonicalizeAllowingMissing(
 }
 
 /**
- * Validates that `relPath` stays strictly inside `workspaceRoot`.
- * Rejects empty paths, absolute paths, `..` traversal, `.git` segments, NUL bytes,
- * and symlink escapes (including dangling symlinks and relative `..` inside symlink targets).
- * Returns both the canonical workspace-relative POSIX path and the resolved absolute path.
+ * Validates that `relPath` is lexically safe inside a workspace without following
+ * working-tree symlinks (for reading historical git revisions when the working
+ * tree may have replaced a path with a symlink).
  */
-export async function resolveSafePath(
-  workspaceRoot: string,
-  relPath: string,
-  options: { allowMissing?: boolean } = {},
-): Promise<{ relPath: string; absPath: string }> {
-  const { allowMissing = true } = options;
+export function resolveLexicalRelPath(relPath: string): string {
   if (!relPath || relPath.includes("\0")) {
     throw new UnsafePathError(`Invalid path: ${relPath}`);
   }
@@ -280,6 +274,23 @@ export async function resolveSafePath(
   if (!cleanRel || cleanRel === "." || hasForbiddenGitSegment(cleanRel)) {
     throw new UnsafePathError(`Forbidden path: ${relPath}`);
   }
+
+  return cleanRel;
+}
+
+/**
+ * Validates that `relPath` stays strictly inside `workspaceRoot`.
+ * Rejects empty paths, absolute paths, `..` traversal, `.git` segments, NUL bytes,
+ * and symlink escapes (including dangling symlinks and relative `..` inside symlink targets).
+ * Returns both the canonical workspace-relative POSIX path and the resolved absolute path.
+ */
+export async function resolveSafePath(
+  workspaceRoot: string,
+  relPath: string,
+  options: { allowMissing?: boolean } = {},
+): Promise<{ relPath: string; absPath: string }> {
+  const { allowMissing = true } = options;
+  const cleanRel = resolveLexicalRelPath(relPath);
 
   const rootReal = await fs.realpath(workspaceRoot);
   const candidateAbs = path.resolve(rootReal, ...cleanRel.split("/"));
@@ -333,7 +344,10 @@ function isLikelyBinaryPath(filePath: string): boolean {
   return BINARY_EXTENSIONS.has(ext);
 }
 
-const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const strictUtf8Decoder = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
 
 export function decodeUtf8TextOrNull(buf: Buffer): string | null {
   if (buf.includes(0)) return null;
@@ -1263,15 +1277,17 @@ export class GitHistoryProvider implements HistoryProvider {
     relPath: string,
     revId: string,
   ): Promise<FileReadResult> {
-    const safe = await resolveSafePath(this.workspaceRoot, relPath);
     const rev = validateRevisionToken(revId);
+
+    if (rev === WORKING_REV) {
+      const safe = await resolveSafePath(this.workspaceRoot, relPath);
+      return readWorkingFileStatus(safe.absPath);
+    }
+
+    const cleanRel = resolveLexicalRelPath(relPath);
 
     if (rev === EMPTY_REV) {
       return { kind: "missing" };
-    }
-
-    if (rev === WORKING_REV) {
-      return readWorkingFileStatus(safe.absPath);
     }
 
     const hasHead = await this.hasCommits();
@@ -1280,7 +1296,7 @@ export class GitHistoryProvider implements HistoryProvider {
       return { kind: "missing" };
     }
 
-    const repoRel = this.toRepoRelPath(safe.relPath);
+    const repoRel = this.toRepoRelPath(cleanRel);
     const spec =
       resolvedRev === STAGED_REV ? `:${repoRel}` : `${resolvedRev}:${repoRel}`;
     // Use `git cat-file blob <spec>` so trees/submodules are never dumped as text

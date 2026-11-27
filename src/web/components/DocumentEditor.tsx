@@ -141,12 +141,16 @@ const anchorsField = StateField.define<AnchorsFieldState>({
               const slice = docText.slice(windowStart, windowEnd);
               const found = findNearestQuoteSpan(slice, span.quote, Math.max(0, mappedStart - windowStart));
               if (found) {
-                return {
-                  id: span.id,
-                  from: windowStart + found.from,
-                  to: windowStart + found.to,
-                  quote: span.quote,
-                };
+                const matchStart = windowStart + found.from;
+                const matchEnd = windowStart + found.to;
+                if (matchEnd > range.fromB && matchStart < range.toB) {
+                  return {
+                    id: span.id,
+                    from: matchStart,
+                    to: matchEnd,
+                    quote: span.quote,
+                  };
+                }
               }
             }
           }

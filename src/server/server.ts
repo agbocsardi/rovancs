@@ -24,6 +24,7 @@ import {
   WORKING_REV,
   createHistoryProvider,
   normalizeRelPath,
+  resolveLexicalRelPath,
   resolveSafePath,
   type FileReadResult,
   type HistoryProvider,
@@ -266,6 +267,30 @@ function isJsonContentType(contentType: string | undefined): boolean {
   return mediaType === "application/json";
 }
 
+async function realpathAllowingMissing(rawPath: string): Promise<string> {
+  const abs = path.resolve(rawPath);
+  const tail: string[] = [];
+  let current = abs;
+
+  while (true) {
+    try {
+      const resolved = await fs.realpath(current);
+      return tail.length > 0 ? path.join(resolved, ...tail) : resolved;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return abs;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return abs;
+      }
+      tail.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 async function normalizeRequestedFiles(
   workspaceRoot: string,
   files: string[] | undefined,
@@ -282,12 +307,7 @@ async function normalizeRequestedFiles(
     if (!raw) continue;
     let relCandidate: string;
     if (path.isAbsolute(raw)) {
-      let targetReal: string;
-      try {
-        targetReal = await fs.realpath(raw);
-      } catch {
-        targetReal = path.resolve(raw);
-      }
+      const targetReal = await realpathAllowingMissing(raw);
       const rel = path.relative(rootReal, targetReal);
       relCandidate = normalizeRelPath(rel);
     } else {
@@ -784,17 +804,23 @@ export async function startSessionServer(
           sendError(res, 400, "Missing required query parameter: path");
           return;
         }
-        const safe = await resolveSafePath(workspaceRoot, rawPath);
         const fromRev = reqUrl.searchParams.get("from") || "HEAD";
         const toRev = reqUrl.searchParams.get("to") || WORKING_REV;
+        const usesWorking = fromRev === WORKING_REV || toRev === WORKING_REV;
+        const safe = usesWorking
+          ? await resolveSafePath(workspaceRoot, rawPath)
+          : { relPath: resolveLexicalRelPath(rawPath), absPath: "" };
 
         const changed = await history.listChangedFiles(fromRev, toRev);
-        const listed = changed.find((c) => c.path === safe.relPath);
-        const oldReadPath = listed?.oldPath ?? safe.relPath;
+        const listed =
+          changed.find((c) => c.path === safe.relPath) ??
+          changed.find((c) => c.path === resolveLexicalRelPath(rawPath));
+        const targetRelPath = listed?.path ?? safe.relPath;
+        const oldReadPath = listed?.oldPath ?? targetRelPath;
 
         const [oldResult, newResult] = await Promise.all([
           history.readFileStatusAtRevision(oldReadPath, fromRev),
-          history.readFileStatusAtRevision(safe.relPath, toRev),
+          history.readFileStatusAtRevision(targetRelPath, toRev),
         ]);
 
         const isBinary =
@@ -805,7 +831,7 @@ export async function startSessionServer(
           !isBinary && newResult.kind === "text" ? newResult.content : null;
 
         // Seed working-tree baseline when viewing a non-binary working revision
-        if (!isBinary && !baselines.has(safe.relPath)) {
+        if (!isBinary && usesWorking && !baselines.has(safe.relPath)) {
           if (toRev === WORKING_REV) {
             recordBaselineFromRead(safe.relPath, newResult);
           } else if (fromRev === WORKING_REV && oldReadPath === safe.relPath) {
@@ -816,7 +842,7 @@ export async function startSessionServer(
         const status = inferDiffStatus(oldContent, newContent, listed?.status);
 
         const payload: DiffFileResponse = {
-          path: safe.relPath,
+          path: targetRelPath,
           ...(listed?.oldPath ? { oldPath: listed.oldPath } : {}),
           fromRev,
           toRev,
@@ -861,11 +887,30 @@ export async function startSessionServer(
           const savedPaths: string[] = [];
           for (const edit of validated.normalizedEdits) {
             const safe = validated.editSafes.get(edit.path)!;
+            const baseline = baselines.get(edit.path) ?? "";
             const currentDisk = await history.readFileAtRevision(
               safe.relPath,
               WORKING_REV,
             );
-            if (currentDisk === edit.content) continue;
+            if (
+              edit.content === baseline &&
+              existedBeforeSession.get(edit.path) === false
+            ) {
+              if (currentDisk !== null) {
+                await fs.unlink(safe.absPath).catch((err) => {
+                  if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                    throw err;
+                  }
+                });
+                savedOnDiskPaths.delete(edit.path);
+                savedPaths.push(edit.path);
+              }
+              continue;
+            }
+            if (currentDisk === edit.content) {
+              savedPaths.push(edit.path);
+              continue;
+            }
             await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
             await fs.writeFile(safe.absPath, edit.content, "utf8");
             savedOnDiskPaths.add(edit.path);
@@ -966,22 +1011,22 @@ export async function startSessionServer(
                 safe.relPath,
                 WORKING_REV,
               );
-              if (currentDisk !== edit.content) {
-                if (
-                  edit.content === baseline &&
-                  existedBeforeSession.get(edit.path) === false
-                ) {
+              if (
+                edit.content === baseline &&
+                existedBeforeSession.get(edit.path) === false
+              ) {
+                if (currentDisk !== null) {
                   await fs.unlink(safe.absPath).catch((err) => {
                     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
                       throw err;
                     }
                   });
-                } else {
-                  await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
-                  await fs.writeFile(safe.absPath, edit.content, "utf8");
-                  if (edit.content !== baseline) {
-                    writtenPaths.add(edit.path);
-                  }
+                }
+              } else if (currentDisk !== edit.content) {
+                await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
+                await fs.writeFile(safe.absPath, edit.content, "utf8");
+                if (edit.content !== baseline) {
+                  writtenPaths.add(edit.path);
                 }
               } else if (edit.content !== baseline) {
                 writtenPaths.add(edit.path);

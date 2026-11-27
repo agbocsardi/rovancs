@@ -174,6 +174,7 @@ export function App() {
   const draftContentsRef = useRef(draftContents);
   draftContentsRef.current = draftContents;
   const fileEolRef = useRef<Map<string, "\r\n" | "\n">>(new Map());
+  const rawBaseContentsRef = useRef<Map<string, string>>(new Map());
   const inFlightFileLoadsRef = useRef<Map<string, Promise<DocumentState | null>>>(new Map());
   const pendingJumpRef = useRef<{
     filePath: string;
@@ -411,7 +412,7 @@ export function App() {
 
     if (baseContentsRef.current.has(filePath)) {
       setFileError((curr) => (curr?.path === filePath ? null : curr));
-      setLoadingFilePath((curr) => (curr === filePath ? null : curr));
+      setLoadingFilePath(null);
       return {
         path: filePath,
         baseContent: baseContentsRef.current.get(filePath)!,
@@ -429,31 +430,31 @@ export function App() {
         .then((rawDoc) => {
           const eol = detectLineEnding(rawDoc.currentContent || rawDoc.baseContent);
           fileEolRef.current.set(filePath, eol);
+          if (!rawBaseContentsRef.current.has(filePath)) {
+            rawBaseContentsRef.current.set(filePath, rawDoc.baseContent);
+          }
 
           const normalizedBase = normalizeLineEndings(rawDoc.baseContent);
           const normalizedCurrent = normalizeLineEndings(rawDoc.currentContent);
 
-          setBaseContents((prev) => {
-            if (prev.has(filePath)) return prev;
-            const next = new Map(prev);
-            next.set(filePath, normalizedBase);
-            baseContentsRef.current = next;
-            return next;
-          });
-          setDiskContents((prev) => {
-            if (prev.has(filePath)) return prev;
-            const next = new Map(prev);
-            next.set(filePath, normalizedCurrent);
-            diskContentsRef.current = next;
-            return next;
-          });
-          setDraftContents((prev) => {
-            if (prev.has(filePath)) return prev;
-            const next = new Map(prev);
-            next.set(filePath, normalizedCurrent);
-            draftContentsRef.current = next;
-            return next;
-          });
+          if (!baseContentsRef.current.has(filePath)) {
+            const nextBase = new Map(baseContentsRef.current);
+            nextBase.set(filePath, normalizedBase);
+            baseContentsRef.current = nextBase;
+            setBaseContents(nextBase);
+          }
+          if (!diskContentsRef.current.has(filePath)) {
+            const nextDisk = new Map(diskContentsRef.current);
+            nextDisk.set(filePath, normalizedCurrent);
+            diskContentsRef.current = nextDisk;
+            setDiskContents(nextDisk);
+          }
+          if (!draftContentsRef.current.has(filePath)) {
+            const nextDraft = new Map(draftContentsRef.current);
+            nextDraft.set(filePath, normalizedCurrent);
+            draftContentsRef.current = nextDraft;
+            setDraftContents(nextDraft);
+          }
 
           return {
             ...rawDoc,
@@ -510,14 +511,14 @@ export function App() {
 
   // Fetch changed files when revision range changes, when entering review mode, or after saving to disk
   const [reviewFetchSeq, setReviewFetchSeq] = useState(0);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
 
   const enterReviewMode = useCallback(() => {
-    setMode((prev) => {
-      if (prev !== "review") {
-        setReviewFetchSeq((s) => s + 1);
-      }
-      return "review";
-    });
+    if (modeRef.current !== "review") {
+      setReviewFetchSeq((s) => s + 1);
+    }
+    setMode("review");
   }, []);
 
   useEffect(() => {
@@ -544,6 +545,7 @@ export function App() {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        setReviewFiles([]);
         setReviewFilesLoading(false);
         setDiffError(err instanceof Error ? err.message : String(err));
         const pending = pendingJumpRef.current;
@@ -814,7 +816,8 @@ export function App() {
         const targetFromRev = comment.anchor.fromRev ?? fromRev;
         const targetToRev = comment.anchor.toRev ?? toRev;
         const willFetchSummary =
-          mode !== "review" || targetFromRev !== fromRev || targetToRev !== toRev;
+          Boolean(session?.isGitRepo) &&
+          (mode !== "review" || targetFromRev !== fromRev || targetToRev !== toRev);
 
         if (willFetchSummary) {
           pendingJumpRef.current = {
@@ -824,19 +827,24 @@ export function App() {
           };
           setReviewFilesLoading(true);
           enterReviewMode();
-          if (comment.anchor.fromRev && comment.anchor.toRev) {
-            setFromRev(comment.anchor.fromRev);
-            setToRev(comment.anchor.toRev);
+          if (targetFromRev !== fromRev) {
+            setFromRev(targetFromRev);
+          }
+          if (targetToRev !== toRev) {
+            setToRev(targetToRev);
           }
         } else {
           pendingJumpRef.current = null;
+          if (session?.isGitRepo && mode !== "review") {
+            enterReviewMode();
+          }
           if (!effectiveReviewEntriesRef.current.some((f) => f.path === comment.filePath)) {
             setReviewShowAllFiles(true);
           }
         }
       }
     },
-    [mode, fromRev, toRev, enterReviewMode],
+    [session?.isGitRepo, mode, fromRev, toRev, enterReviewMode],
   );
 
   const handleEditCurrentFromReview = useCallback((filePath: string) => {
@@ -846,6 +854,11 @@ export function App() {
   }, []);
 
   const toWireContent = useCallback((filePath: string, normalizedContent: string): string => {
+    const normalizedBase = baseContentsRef.current.get(filePath);
+    const rawBase = rawBaseContentsRef.current.get(filePath);
+    if (normalizedBase !== undefined && rawBase !== undefined && normalizedContent === normalizedBase) {
+      return rawBase;
+    }
     const eol = fileEolRef.current.get(filePath) ?? "\n";
     return applyLineEnding(normalizedContent, eol);
   }, []);
