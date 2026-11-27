@@ -17,6 +17,7 @@ export function FinishSummary({
   const [copied, setCopied] = useState(false);
 
   const isCancelled = result.action === "cancel";
+  const isSaveOnly = result.action === "save_only";
   const editedFiles = result.editedFiles;
   const writtenFilesCount = editedFiles.filter((f) => f.written).length;
   const allWritten = editedFiles.length === writtenFilesCount;
@@ -38,12 +39,18 @@ export function FinishSummary({
           <div className={`tx-finish-status-dot ${isCancelled ? "is-cancel" : "is-finish"}`} />
           <div>
             <h2 className="tx-finish-title">
-              {isCancelled ? "Session cancelled" : "Session sent to agent"}
+              {isCancelled
+                ? "Session cancelled"
+                : isSaveOnly
+                  ? "Saved to disk"
+                  : "Saved & sent to agent"}
             </h2>
             <p className="tx-finish-subtitle">
               {isCancelled
                 ? "No changes were sent. You can safely close this tab."
-                : "Your edits and annotations have been delivered — you can close this tab."}
+                : isSaveOnly
+                  ? "Your edits have been saved to disk without requesting another agent turn."
+                  : "Your edits and annotations have been saved and delivered — you can close this tab."}
             </p>
             {autoClosePending && (
               <p className="tx-finish-autoclose-note">

@@ -71,15 +71,19 @@ const CommentItemSchema = z.object({
   createdAt: z.string(),
 });
 
+const FinishEditSchema = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+});
+
+const SavePayloadSchema = z.object({
+  edits: z.array(FinishEditSchema),
+});
+
 const FinishPayloadSchema = z.object({
-  action: z.enum(["finish", "cancel"]),
+  action: z.enum(["finish", "save_only", "cancel"]),
   generalNote: z.string().optional(),
-  edits: z.array(
-    z.object({
-      path: z.string().min(1),
-      content: z.string(),
-    }),
-  ),
+  edits: z.array(FinishEditSchema),
   comments: z.array(CommentItemSchema),
 });
 
@@ -392,7 +396,71 @@ export async function startSessionServer(
 
   // Maps repo-relative path -> initial baseline content recorded on first read
   const baselines = new Map<string, string>();
+  // Tracks files written mid-session via POST /api/save so Finish still reports the full session diff
+  const savedOnDiskPaths = new Set<string>();
   let settled = false;
+
+  const validateAndNormalizeEdits = async (
+    rawEdits: FinishPayload["edits"],
+    res: http.ServerResponse,
+  ): Promise<{
+    normalizedEdits: FinishPayload["edits"];
+    editSafes: Map<string, { relPath: string; absPath: string }>;
+  } | null> => {
+    const dedupedEdits = new Map<
+      string,
+      { edit: FinishPayload["edits"][number]; safe: { relPath: string; absPath: string } }
+    >();
+
+    for (const edit of rawEdits) {
+      const safe = await resolveSafePath(workspaceRoot, edit.path);
+      try {
+        const stat = await fs.stat(safe.absPath);
+        if (stat.isDirectory()) {
+          sendError(
+            res,
+            400,
+            `Cannot write file because target is a directory: ${safe.relPath}`,
+          );
+          return null;
+        }
+      } catch (statErr) {
+        const code = (statErr as NodeJS.ErrnoException).code;
+        if (code === "ENOTDIR") {
+          sendError(
+            res,
+            400,
+            `Cannot write file because an ancestor is not a directory: ${safe.relPath}`,
+          );
+          return null;
+        }
+        if (code !== "ENOENT") {
+          throw statErr;
+        }
+      }
+      dedupedEdits.set(safe.relPath, {
+        edit: { path: safe.relPath, content: edit.content },
+        safe,
+      });
+    }
+
+    const normalizedEdits: FinishPayload["edits"] = [];
+    const editSafes = new Map<string, { relPath: string; absPath: string }>();
+
+    for (const { edit, safe } of dedupedEdits.values()) {
+      if (!baselines.has(safe.relPath)) {
+        const disk = await history.readFileAtRevision(
+          safe.relPath,
+          WORKING_REV,
+        );
+        baselines.set(safe.relPath, disk ?? "");
+      }
+      normalizedEdits.push(edit);
+      editSafes.set(safe.relPath, safe);
+    }
+
+    return { normalizedEdits, editSafes };
+  };
 
   let resolveResult!: (result: SessionResult) => void;
   let rejectResult!: (err: Error) => void;
@@ -546,6 +614,46 @@ export async function startSessionServer(
         return;
       }
 
+      if (method === "POST" && pathname === "/api/save") {
+        if (settled) {
+          sendError(res, 409, "Session has already finished");
+          return;
+        }
+
+        const rawBody = await readJsonBody(req);
+        const parsed = SavePayloadSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendError(
+            res,
+            400,
+            `Invalid save payload: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+          );
+          return;
+        }
+
+        const validated = await validateAndNormalizeEdits(parsed.data.edits, res);
+        if (!validated) return;
+
+        const savedPaths: string[] = [];
+        if (!options.noWrite) {
+          for (const edit of validated.normalizedEdits) {
+            const safe = validated.editSafes.get(edit.path)!;
+            const currentDisk = await history.readFileAtRevision(
+              safe.relPath,
+              WORKING_REV,
+            );
+            if (currentDisk === edit.content) continue;
+            await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
+            await fs.writeFile(safe.absPath, edit.content, "utf8");
+            savedOnDiskPaths.add(edit.path);
+            savedPaths.push(edit.path);
+          }
+        }
+
+        sendJson(res, 200, { ok: true, result: { savedPaths } });
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/finish") {
         if (settled) {
           sendError(res, 409, "Session has already finished");
@@ -563,58 +671,10 @@ export async function startSessionServer(
           return;
         }
 
-        // Normalize, deduplicate (last entry wins), and pre-validate all targets before writing
-        const dedupedEdits = new Map<
-          string,
-          { edit: FinishPayload["edits"][number]; safe: { relPath: string; absPath: string } }
-        >();
+        const validated = await validateAndNormalizeEdits(parsed.data.edits, res);
+        if (!validated) return;
 
-        for (const edit of parsed.data.edits) {
-          const safe = await resolveSafePath(workspaceRoot, edit.path);
-          try {
-            const stat = await fs.stat(safe.absPath);
-            if (stat.isDirectory()) {
-              sendError(
-                res,
-                400,
-                `Cannot write file because target is a directory: ${safe.relPath}`,
-              );
-              return;
-            }
-          } catch (statErr) {
-            const code = (statErr as NodeJS.ErrnoException).code;
-            if (code === "ENOTDIR") {
-              sendError(
-                res,
-                400,
-                `Cannot write file because an ancestor is not a directory: ${safe.relPath}`,
-              );
-              return;
-            }
-            if (code !== "ENOENT") {
-              throw statErr;
-            }
-          }
-          dedupedEdits.set(safe.relPath, {
-            edit: { path: safe.relPath, content: edit.content },
-            safe,
-          });
-        }
-
-        const normalizedEdits: FinishPayload["edits"] = [];
-        const editSafes = new Map<string, { relPath: string; absPath: string }>();
-
-        for (const { edit, safe } of dedupedEdits.values()) {
-          if (!baselines.has(safe.relPath)) {
-            const disk = await history.readFileAtRevision(
-              safe.relPath,
-              WORKING_REV,
-            );
-            baselines.set(safe.relPath, disk ?? "");
-          }
-          normalizedEdits.push(edit);
-          editSafes.set(safe.relPath, safe);
-        }
+        const { normalizedEdits, editSafes } = validated;
 
         const normalizedComments: FinishPayload["comments"] = [];
         for (const comment of parsed.data.comments) {
@@ -632,15 +692,29 @@ export async function startSessionServer(
           comments: normalizedComments,
         };
 
-        const writtenPaths = new Set<string>();
-        if (normalizedPayload.action === "finish" && !options.noWrite) {
+        const shouldWrite =
+          (normalizedPayload.action === "finish" ||
+            normalizedPayload.action === "save_only") &&
+          !options.noWrite;
+
+        const writtenPaths = new Set<string>(
+          normalizedPayload.action === "cancel" ? [] : savedOnDiskPaths,
+        );
+        if (shouldWrite) {
           for (const edit of normalizedPayload.edits) {
             const baseline = baselines.get(edit.path) ?? "";
-            if (edit.content === baseline) continue;
             const safe = editSafes.get(edit.path)!;
-            await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
-            await fs.writeFile(safe.absPath, edit.content, "utf8");
-            writtenPaths.add(edit.path);
+            const currentDisk = await history.readFileAtRevision(
+              safe.relPath,
+              WORKING_REV,
+            );
+            if (currentDisk !== edit.content) {
+              await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
+              await fs.writeFile(safe.absPath, edit.content, "utf8");
+              writtenPaths.add(edit.path);
+            } else if (edit.content !== baseline) {
+              writtenPaths.add(edit.path);
+            }
           }
         }
 

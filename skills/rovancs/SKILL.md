@@ -53,7 +53,7 @@ Common CLI flags:
 - `--no-open` — print the local URL without auto-opening a browser tab.
 - `--json` — print the full JSON `SessionResult` to stdout instead of Markdown.
 
-- **Blocking behavior:** The CLI opens the local browser UI and **blocks until the user clicks _Finish & Send to Agent_ or _Cancel_**.
+- **Blocking behavior:** The CLI opens the local browser UI and **blocks until the user clicks _Save & Send to Agent_, _Save & Done_, or _Cancel_**.
 - **Timeouts:** Humans may spend several minutes reading, editing, and commenting. Run the CLI command with **no short timeout** (use an unbounded or long timeout) and wait for stdout rather than polling or killing the process early.
 - The structured feedback report is printed to stdout once the session ends.
 
@@ -61,10 +61,11 @@ Common CLI flags:
 
 When the user completes a session, `rovancs` returns a structured Markdown report containing the action taken, any direct file edits, anchored comments, and an optional general note.
 
-### Action: `Finished` vs `Cancelled`
+### Action: `Finished` vs `Saved (No Agent Action Needed)` vs `Cancelled`
 
-- **`Cancelled`:** The user aborted the session. **No files on disk were modified.** Make no unrequested changes; ask the user how they would like to proceed if unclear.
-- **`Finished`:** Proceed through the sections below in order.
+- **`Cancelled`:** The user aborted the session. **No unsaved drafts were written.** Make no unrequested changes; ask the user how they would like to proceed if unclear.
+- **`Saved (No Agent Action Needed)` (`action: "save_only"`):** The user touched up and saved their own edits directly to disk and closed the session without requesting another agent turn. **Do not make follow-up edits or rewrite their changes**—acknowledge briefly and stop.
+- **`Finished` (`action: "finish"`):** Proceed through the sections below in order.
 
 ### `## File Edits (already written to disk)`
 

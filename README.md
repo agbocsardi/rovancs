@@ -36,7 +36,7 @@ rovancs review --from HEAD~3
 rovancs review --from main --to HEAD paper.tex
 ```
 
-Each command opens the local browser UI and waits until you click **Finish & Send to Agent** (writes your edits to disk and prints the report to stdout) or **Cancel** (leaves files untouched).
+Each command opens the local browser UI and waits until you click **Save & Send to Agent** (writes your edits to disk and sends diffs + anchored comments back to the agent), **Save & Done** (writes your touch-ups to disk and ends the session without asking for another agent turn; `⌘S` also saves in-place while you keep editing), or **Cancel**.
 
 ## MCP Configuration
 

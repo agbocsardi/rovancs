@@ -42,7 +42,7 @@ export async function startMcpServer(): Promise<void> {
     {
       title: "Open files in Rovancs",
       description:
-        "Open one or more plain-text files in the browser for collaborative editing and text-anchored commenting. Blocks until the user clicks Finish or Cancel, writes approved edits to disk, and returns a structured diff and anchored comments report.",
+        "Open one or more plain-text files in the browser for collaborative editing and text-anchored commenting. Blocks until the user clicks Save & Send to Agent, Save & Done (no follow-up agent edits needed), or Cancel, writes approved edits to disk, and returns a structured diff and anchored comments report.",
       inputSchema: {
         files: z
           .array(z.string())

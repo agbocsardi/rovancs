@@ -4,6 +4,8 @@ import type {
   FinishPayload,
   FinishResponse,
   RevisionDiffSummary,
+  SavePayload,
+  SaveResponse,
   SessionInitPayload,
 } from "../shared/api.js";
 
@@ -52,6 +54,14 @@ export async function fetchFileDiff(
     to: toRev,
   });
   return readJson<DiffFileResponse>(`/api/diff?${params.toString()}`);
+}
+
+export async function saveDrafts(payload: SavePayload): Promise<SaveResponse> {
+  return readJson<SaveResponse>("/api/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function finishSession(payload: FinishPayload): Promise<FinishResponse> {

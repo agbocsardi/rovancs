@@ -96,11 +96,21 @@ export interface FinishFileEdit {
   content: string;
 }
 
+export type SessionFinishAction = "finish" | "save_only" | "cancel";
+
 export interface FinishPayload {
-  action: "finish" | "cancel";
+  action: SessionFinishAction;
   generalNote?: string;
   edits: FinishFileEdit[];
   comments: CommentItem[];
+}
+
+export interface SavePayload {
+  edits: FinishFileEdit[];
+}
+
+export interface SaveResult {
+  savedPaths: string[];
 }
 
 export interface FileDiffSummary {
@@ -112,7 +122,7 @@ export interface FileDiffSummary {
 }
 
 export interface SessionResult {
-  action: "finish" | "cancel";
+  action: SessionFinishAction;
   workspaceRoot: string;
   generalNote?: string;
   editedFiles: FileDiffSummary[];

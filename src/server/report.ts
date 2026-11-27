@@ -3,6 +3,7 @@ import type {
   CommentItem,
   FileDiffSummary,
   FinishPayload,
+  SessionFinishAction,
   SessionResult,
 } from "../shared/types.js";
 
@@ -129,7 +130,7 @@ function chooseFence(content: string, lang: string): string {
 }
 
 export function formatSessionReport(input: {
-  action: "finish" | "cancel";
+  action: SessionFinishAction;
   workspaceRoot: string;
   generalNote?: string;
   editedFiles: FileDiffSummary[];
@@ -138,9 +139,21 @@ export function formatSessionReport(input: {
   const { action, workspaceRoot, generalNote, editedFiles, comments } = input;
   const lines: string[] = [];
 
-  const statusLabel = action === "finish" ? "Finished" : "Cancelled";
+  const statusLabel =
+    action === "finish"
+      ? "Finished"
+      : action === "save_only"
+        ? "Saved (No Agent Action Needed)"
+        : "Cancelled";
   lines.push(`# Rovancs Session ${statusLabel}`);
   lines.push(`Workspace: \`${workspaceRoot}\``);
+
+  if (action === "save_only") {
+    lines.push("");
+    lines.push(
+      "_The user saved their own touch-up edits directly to disk and closed the session without requesting follow-up agent edits._",
+    );
+  }
 
   const trimmedNote = generalNote?.trim();
   if (trimmedNote) {
@@ -150,7 +163,7 @@ export function formatSessionReport(input: {
   }
 
   lines.push("");
-  if (action === "finish") {
+  if (action === "finish" || action === "save_only") {
     lines.push("## File Edits (already written to disk)");
   } else {
     lines.push("## File Edits (discarded on cancel)");

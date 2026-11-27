@@ -4,6 +4,8 @@ import type {
   DocumentState,
   FinishPayload,
   RevisionDiffSummary,
+  SavePayload,
+  SaveResult,
   SessionInitPayload,
   SessionResult,
 } from "./types.js";
@@ -23,6 +25,10 @@ import type {
  * GET  /api/diff?path=<repo-relative-path>&from=<revId>&to=<revId>
  *   -> DiffFileResponse
  *
+ * POST /api/save
+ *   body: SavePayload
+ *   -> { ok: true; result: SaveResult }
+ *
  * POST /api/finish
  *   body: FinishPayload
  *   -> { ok: true; result: SessionResult }
@@ -30,6 +36,11 @@ import type {
  * GET  /api/health
  *   -> { ok: true }
  */
+export interface SaveResponse {
+  ok: true;
+  result: SaveResult;
+}
+
 export interface FinishResponse {
   ok: true;
   result: SessionResult;
@@ -41,6 +52,8 @@ export type {
   DocumentState,
   FinishPayload,
   RevisionDiffSummary,
+  SavePayload,
+  SaveResult,
   SessionInitPayload,
   SessionResult,
 };

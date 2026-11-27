@@ -5,6 +5,7 @@ import type {
   DiffFileResponse,
   DocumentState,
   FinishFileEdit,
+  SessionFinishAction,
   SessionInitPayload,
   SessionMode,
   SessionResult,
@@ -16,6 +17,7 @@ import {
   fetchRevisionDiffSummary,
   fetchSession,
   finishSession,
+  saveDrafts,
 } from "./api.js";
 import { buildSpanAnchor, relocateSpanInText, resolveFinalCommentAnchors } from "./lib/anchors.js";
 import { FileTreePanel } from "./components/FileTreePanel.js";
@@ -124,6 +126,7 @@ export function App() {
 
   // Loaded files & in-memory drafts
   const [baseContents, setBaseContents] = useState<Map<string, string>>(() => new Map());
+  const [diskContents, setDiskContents] = useState<Map<string, string>>(() => new Map());
   const [draftContents, setDraftContents] = useState<Map<string, string>>(() => new Map());
   const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -145,12 +148,19 @@ export function App() {
   const [generalNote, setGeneralNote] = useState("");
 
   // Submission / finish state
-  const [submitting, setSubmitting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [savedToast, setSavedToast] = useState(false);
+  const [submittingAction, setSubmittingAction] = useState<SessionFinishAction | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [sessionResult, setSessionResult] = useState<SessionResult | null>(null);
+  const savedToastTimerRef = useRef<number | null>(null);
+
+  const submitting = submittingAction !== null;
 
   const baseContentsRef = useRef(baseContents);
   baseContentsRef.current = baseContents;
+  const diskContentsRef = useRef(diskContents);
+  diskContentsRef.current = diskContents;
   const draftContentsRef = useRef(draftContents);
   draftContentsRef.current = draftContents;
   const fileLoadSeqRef = useRef(0);
@@ -193,6 +203,9 @@ export function App() {
   useEffect(() => {
     return () => {
       activeResizeCleanupRef.current?.();
+      if (savedToastTimerRef.current !== null) {
+        window.clearTimeout(savedToastTimerRef.current);
+      }
       for (const id of autoCloseTimersRef.current) {
         window.clearTimeout(id);
       }
@@ -401,6 +414,13 @@ export function App() {
         baseContentsRef.current = next;
         return next;
       });
+      setDiskContents((prev) => {
+        if (prev.has(filePath)) return prev;
+        const next = new Map(prev);
+        next.set(filePath, doc.currentContent);
+        diskContentsRef.current = next;
+        return next;
+      });
       setDraftContents((prev) => {
         if (prev.has(filePath)) return prev;
         const next = new Map(prev);
@@ -504,6 +524,17 @@ export function App() {
     return set;
   }, [draftContents, baseContents]);
 
+  const unsavedDiskFiles = useMemo(() => {
+    const set = new Set<string>();
+    for (const [path, draft] of draftContents.entries()) {
+      const disk = diskContents.get(path) ?? baseContents.get(path);
+      if (disk !== undefined && draft !== disk) {
+        set.add(path);
+      }
+    }
+    return set;
+  }, [draftContents, diskContents, baseContents]);
+
   const commentCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const c of comments) {
@@ -512,7 +543,8 @@ export function App() {
     return counts;
   }, [comments]);
 
-  const hasUnsavedWork = dirtyFiles.size > 0 || comments.length > 0 || generalNote.trim().length > 0;
+  const hasUnsavedWork =
+    unsavedDiskFiles.size > 0 || comments.length > 0 || generalNote.trim().length > 0;
 
   useEffect(() => {
     if (sessionResult) return;
@@ -672,15 +704,65 @@ export function App() {
     setMode("edit");
   }, []);
 
+  const handleSaveToDisk = useCallback(async () => {
+    if (saving || submitting || sessionResult) return;
+    const edits: FinishFileEdit[] = [];
+    for (const [filePath, draft] of draftContentsRef.current.entries()) {
+      const disk = diskContentsRef.current.get(filePath) ?? baseContentsRef.current.get(filePath);
+      if (disk !== undefined && draft !== disk) {
+        edits.push({ path: filePath, content: draft });
+      }
+    }
+    if (edits.length === 0) {
+      setSavedToast(true);
+      if (savedToastTimerRef.current !== null) window.clearTimeout(savedToastTimerRef.current);
+      savedToastTimerRef.current = window.setTimeout(() => setSavedToast(false), 1600);
+      return;
+    }
+
+    setSaving(true);
+    setSubmitError(null);
+    try {
+      await saveDrafts({ edits });
+      setDiskContents((prev) => {
+        const next = new Map(prev);
+        for (const edit of edits) {
+          next.set(edit.path, edit.content);
+        }
+        diskContentsRef.current = next;
+        return next;
+      });
+      setSavedToast(true);
+      if (savedToastTimerRef.current !== null) window.clearTimeout(savedToastTimerRef.current);
+      savedToastTimerRef.current = window.setTimeout(() => setSavedToast(false), 1800);
+    } catch (err: unknown) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }, [saving, submitting, sessionResult]);
+
   const handleFinish = useCallback(
-    async (action: "finish" | "cancel") => {
-      if (submitting || sessionResult) return;
-      setSubmitting(true);
+    async (action: SessionFinishAction) => {
+      if (submitting || saving || sessionResult) return;
+
+      if (action === "save_only" && (comments.length > 0 || generalNote.trim().length > 0)) {
+        const countLabel =
+          comments.length > 0
+            ? `${comments.length} annotation${comments.length === 1 ? "" : "s"}`
+            : "your general note";
+        const ok = window.confirm(
+          `Save & Finish without sending ${countLabel} to the agent?\n\nChoose "Save & Send to Agent" if you want the agent to act on your notes.`,
+        );
+        if (!ok) return;
+      }
+
+      setSubmittingAction(action);
       setSubmitError(null);
 
       try {
         const edits: FinishFileEdit[] = [];
-        if (action === "finish") {
+        if (action === "finish" || action === "save_only") {
           for (const [filePath, draft] of draftContentsRef.current.entries()) {
             const base = baseContentsRef.current.get(filePath);
             if (base !== undefined && draft !== base) {
@@ -721,15 +803,20 @@ export function App() {
       } catch (err: unknown) {
         setSubmitError(err instanceof Error ? err.message : String(err));
       } finally {
-        setSubmitting(false);
+        setSubmittingAction(null);
       }
     },
-    [submitting, sessionResult, comments, generalNote, autoClose],
+    [submitting, saving, sessionResult, comments, generalNote, autoClose],
   );
 
-  // Global Cmd+Enter to finish when focus is not inside a textarea/input/editor composer
+  // Global Cmd+S to save drafts to disk, Cmd+Enter to Save & Send to Agent
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSaveToDisk();
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         const target = e.target as HTMLElement | null;
         if (
@@ -746,7 +833,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleFinish]);
+  }, [handleSaveToDisk, handleFinish]);
 
   // Tree entries to display depending on mode & toggle
   const sidebarEntries = useMemo<TreeFileEntry[]>(() => {
@@ -925,19 +1012,44 @@ export function App() {
           <button
             type="button"
             className="tx-btn tx-btn-ghost"
-            disabled={submitting}
+            disabled={submitting || saving}
             onClick={() => void handleFinish("cancel")}
+            title="Discard unsaved drafts and close session"
           >
             Cancel
           </button>
           <button
             type="button"
-            className="tx-btn tx-btn-primary"
-            disabled={submitting}
-            onClick={() => void handleFinish("finish")}
-            title="Finish session and send edits + comments to agent"
+            className="tx-btn tx-btn-secondary"
+            disabled={submitting || saving}
+            onClick={() => void handleSaveToDisk()}
+            title="Write current edits to disk and keep editing (⌘S)"
           >
-            {submitting ? "Sending…" : "Finish & Send to Agent"}
+            {saving
+              ? "Saving…"
+              : savedToast && unsavedDiskFiles.size === 0
+                ? "Saved ✓"
+                : unsavedDiskFiles.size > 0
+                  ? `Save (${unsavedDiskFiles.size})`
+                  : "Save"}
+          </button>
+          <button
+            type="button"
+            className="tx-btn tx-btn-secondary"
+            disabled={submitting || saving}
+            onClick={() => void handleFinish("save_only")}
+            title="Save edits to disk and end the session without requesting another agent turn"
+          >
+            {submittingAction === "save_only" ? "Saving…" : "Save & Done"}
+          </button>
+          <button
+            type="button"
+            className="tx-btn tx-btn-primary"
+            disabled={submitting || saving}
+            onClick={() => void handleFinish("finish")}
+            title="Save edits to disk and send diffs + annotations to the agent (⌘↵)"
+          >
+            {submittingAction === "finish" ? "Sending…" : "Save & Send to Agent"}
           </button>
         </div>
       </header>
