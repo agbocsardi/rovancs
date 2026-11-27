@@ -519,6 +519,7 @@ export async function startSessionServer(
           workspaceRoot,
           workspaceName: path.basename(workspaceRoot) || workspaceRoot,
           isGitRepo: history.isGitRepo,
+          noWrite: Boolean(options.noWrite),
           initialFile,
           targetFiles,
           files: mergedFiles,

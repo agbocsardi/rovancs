@@ -1,6 +1,6 @@
 export type SessionMode = "edit" | "review";
 
-export type RevisionKind = "working" | "staged" | "commit" | "turn";
+export type RevisionKind = "working" | "staged" | "commit" | "turn" | "empty";
 
 export interface RevisionRef {
   id: string;
@@ -22,6 +22,7 @@ export type FileChangeStatus =
 
 export interface TreeFileEntry {
   path: string;
+  oldPath?: string;
   status: FileChangeStatus;
   hasComments?: boolean;
   isDirty?: boolean;
@@ -68,6 +69,7 @@ export interface SessionInitPayload {
   workspaceRoot: string;
   workspaceName: string;
   isGitRepo: boolean;
+  noWrite: boolean;
   initialFile: string | null;
   targetFiles: string[];
   files: TreeFileEntry[];
@@ -78,11 +80,13 @@ export interface SessionInitPayload {
 
 export interface DiffFileResponse {
   path: string;
+  oldPath?: string;
   fromRev: string;
   toRev: string;
   oldContent: string | null;
   newContent: string | null;
   status: FileChangeStatus;
+  isBinary?: boolean;
 }
 
 export interface RevisionDiffSummary {

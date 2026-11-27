@@ -9,8 +9,22 @@ import type {
   SessionInitPayload,
 } from "../shared/api.js";
 
+function getSessionTokenFromUrl(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return new URLSearchParams(window.location.search).get("session");
+  } catch {
+    return null;
+  }
+}
+
 async function readJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {
-  const response = await fetch(input, init);
+  const headers = new Headers(init?.headers);
+  const token = getSessionTokenFromUrl();
+  if (token) {
+    headers.set("X-Rovancs-Session", token);
+  }
+  const response = await fetch(input, { ...init, headers });
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
     try {
