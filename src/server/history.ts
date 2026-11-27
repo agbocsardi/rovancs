@@ -112,73 +112,86 @@ async function assertPathWithinRoot(
 }
 
 /**
- * Resolves a path (which may not exist yet) against the realpath of its nearest
- * existing ancestor, detecting symlink escapes even through dangling symlinks.
+ * Resolves a path component-by-component left-to-right (matching POSIX kernel
+ * symlink resolution) so symlinks, dangling symlinks, relative `..` inside link
+ * targets, and `ELOOP` cycles are all accurately resolved before containment checks.
  */
-async function resolveThroughNearestExisting(
-  rootReal: string,
+async function canonicalizeAllowingMissing(
   targetAbs: string,
-  relPath: string,
-  depth = 0,
-): Promise<string> {
-  if (depth > 40) {
-    throw new UnsafePathError(`Too many levels of symbolic links: ${relPath}`);
-  }
+  relLabel: string,
+): Promise<{ canonicalAbs: string; exists: boolean }> {
+  const parsed = path.parse(path.resolve(targetAbs));
+  const queue = path
+    .resolve(targetAbs)
+    .slice(parsed.root.length)
+    .split(path.sep)
+    .filter(Boolean);
 
-  try {
-    return await fs.realpath(targetAbs);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT") {
+  let current = parsed.root;
+  let symlinkHops = 0;
+  let missingTail = false;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === ".") continue;
+    if (seg === "..") {
+      current = path.dirname(current);
+      continue;
+    }
+
+    const next = path.join(current, seg);
+    if (missingTail) {
+      current = next;
+      continue;
+    }
+
+    let stat: Awaited<ReturnType<typeof fs.lstat>>;
+    try {
+      stat = await fs.lstat(next);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        missingTail = true;
+        current = next;
+        continue;
+      }
+      if (code === "ELOOP") {
+        throw new UnsafePathError(`Too many levels of symbolic links: ${relLabel}`);
+      }
       throw err;
     }
-  }
 
-  // If the path itself is a dangling symlink, resolve its link target and check recursively
-  try {
-    const stat = await fs.lstat(targetAbs);
     if (stat.isSymbolicLink()) {
-      const linkTarget = await fs.readlink(targetAbs);
-      const nextTarget = path.resolve(path.dirname(targetAbs), linkTarget);
-      const resolvedLink = await resolveThroughNearestExisting(
-        rootReal,
-        nextTarget,
-        relPath,
-        depth + 1,
-      );
-      await assertPathWithinRoot(
-        rootReal,
-        resolvedLink,
-        relPath,
-        "Symlink target escapes workspace root",
-      );
-      return resolvedLink;
-    }
-  } catch (err) {
-    if (err instanceof UnsafePathError) throw err;
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT") {
-      throw err;
+      symlinkHops++;
+      if (symlinkHops > 40) {
+        throw new UnsafePathError(`Too many levels of symbolic links: ${relLabel}`);
+      }
+      const linkTarget = await fs.readlink(next);
+      if (path.isAbsolute(linkTarget)) {
+        const linkParsed = path.parse(linkTarget);
+        current = linkParsed.root;
+        missingTail = false;
+        const linkSegs = linkTarget
+          .slice(linkParsed.root.length)
+          .split(path.sep)
+          .filter(Boolean);
+        queue.unshift(...linkSegs);
+      } else {
+        const linkSegs = linkTarget.split(path.sep).filter(Boolean);
+        queue.unshift(...linkSegs);
+      }
+    } else {
+      current = next;
     }
   }
 
-  const parent = path.dirname(targetAbs);
-  if (parent === targetAbs) {
-    return targetAbs;
-  }
-  const parentResolved = await resolveThroughNearestExisting(
-    rootReal,
-    parent,
-    relPath,
-    depth + 1,
-  );
-  return path.resolve(parentResolved, path.basename(targetAbs));
+  return { canonicalAbs: current, exists: !missingTail };
 }
 
 /**
  * Validates that `relPath` stays strictly inside `workspaceRoot`.
  * Rejects empty paths, absolute paths, `..` traversal, NUL bytes, and symlink escapes
- * (including dangling symlinks).
+ * (including dangling symlinks and relative `..` inside symlink targets).
  * Returns both the normalized POSIX relative path and the resolved absolute path.
  */
 export async function resolveSafePath(
@@ -218,50 +231,27 @@ export async function resolveSafePath(
     "Path escapes workspace root",
   );
 
-  // Symlink escape check (handles existing targets, dangling symlinks, and symlinked ancestors)
-  try {
-    const targetReal = await fs.realpath(candidateAbs);
-    await assertPathWithinRoot(
-      rootReal,
-      targetReal,
-      relPath,
-      "Symlink target escapes workspace root",
-    );
-  } catch (err) {
-    if (err instanceof UnsafePathError) throw err;
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT") {
-      throw err;
-    }
-    if (!allowMissing) {
-      // Still reject dangling symlinks escaping root with UnsafePathError before ENOENT
-      const resolvedMissing = await resolveThroughNearestExisting(
-        rootReal,
-        candidateAbs,
-        relPath,
-      );
-      await assertPathWithinRoot(
-        rootReal,
-        resolvedMissing,
-        relPath,
-        "Symlink target escapes workspace root",
-      );
-      throw err;
-    }
-    const resolvedMissing = await resolveThroughNearestExisting(
-      rootReal,
-      candidateAbs,
-      relPath,
-    );
-    await assertPathWithinRoot(
-      rootReal,
-      resolvedMissing,
-      relPath,
-      "Symlink target escapes workspace root",
-    );
+  // Full POSIX component-by-component symlink canonicalization check
+  const { canonicalAbs, exists } = await canonicalizeAllowingMissing(
+    candidateAbs,
+    relPath,
+  );
+  await assertPathWithinRoot(
+    rootReal,
+    canonicalAbs,
+    relPath,
+    "Symlink target escapes workspace root",
+  );
+
+  if (!exists && !allowMissing) {
+    const enoent = new Error(
+      `ENOENT: no such file or directory, open '${candidateAbs}'`,
+    ) as NodeJS.ErrnoException;
+    enoent.code = "ENOENT";
+    throw enoent;
   }
 
-  return { relPath: cleanRel, absPath: candidateAbs };
+  return { relPath: cleanRel, absPath: canonicalAbs };
 }
 
 function isLikelyBinaryPath(filePath: string): boolean {
@@ -829,7 +819,8 @@ export class GitHistoryProvider implements HistoryProvider {
     }
 
     if (from === STAGED_REV) {
-      const targetTreeish = to === EMPTY_REV ? EMPTY_TREE_HASH : to;
+      const targetTreeish =
+        to === EMPTY_REV || (!hasHead && to === "HEAD") ? EMPTY_TREE_HASH : to;
       const diffRes = await runGit(this.workspaceRoot, [
         "diff",
         "-R",

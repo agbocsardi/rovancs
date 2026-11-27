@@ -382,6 +382,9 @@ export function App() {
     setActiveCommentId((curr) => (curr === commentId ? null : curr));
   }, []);
 
+  const reviewFilesRef = useRef(reviewFiles);
+  reviewFilesRef.current = reviewFiles;
+
   const handleJumpToComment = useCallback(
     (comment: CommentItem) => {
       setActiveCommentId(comment.id);
@@ -397,6 +400,9 @@ export function App() {
         if (comment.anchor.fromRev && comment.anchor.toRev) {
           setFromRev(comment.anchor.fromRev);
           setToRev(comment.anchor.toRev);
+        }
+        if (!reviewFilesRef.current.some((f) => f.path === comment.filePath)) {
+          setReviewShowAllFiles(true);
         }
       }
     },

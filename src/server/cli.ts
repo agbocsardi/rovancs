@@ -244,7 +244,7 @@ async function runInstallSkill(parsed: ParsedCli): Promise<void> {
 
   let targetDir: string;
   if (parsed.dest) {
-    targetDir = path.join(path.resolve(parsed.dest), "texnotator");
+    targetDir = path.join(path.resolve(baseCwd, parsed.dest), "texnotator");
   } else if (parsed.project) {
     targetDir = path.join(baseCwd, ".agents", "skills", "texnotator");
   } else {

@@ -572,7 +572,7 @@ export async function startSessionServer(
         for (const edit of parsed.data.edits) {
           const safe = await resolveSafePath(workspaceRoot, edit.path);
           try {
-            const stat = await fs.lstat(safe.absPath);
+            const stat = await fs.stat(safe.absPath);
             if (stat.isDirectory()) {
               sendError(
                 res,
@@ -583,6 +583,14 @@ export async function startSessionServer(
             }
           } catch (statErr) {
             const code = (statErr as NodeJS.ErrnoException).code;
+            if (code === "ENOTDIR") {
+              sendError(
+                res,
+                400,
+                `Cannot write file because an ancestor is not a directory: ${safe.relPath}`,
+              );
+              return;
+            }
             if (code !== "ENOENT") {
               throw statErr;
             }

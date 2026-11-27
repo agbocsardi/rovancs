@@ -101,7 +101,8 @@ export function FileTreePanel({
 
   const { model } = useFileTree({
     paths,
-    initialExpansion: paths.length <= 60 ? "open" : 2,
+    initialExpansion: "closed",
+    initialExpandedPaths: computeInitialExpandedPaths(paths),
     flattenEmptyDirectories: true,
     initialSelectedPaths: selectedFile ? [selectedFile] : [],
     gitStatus: gitStatusEntries,
@@ -167,13 +168,15 @@ export function FileTreePanel({
     const prepared = prepareFileTreeInput(paths, {
       flattenEmptyDirectories: true,
     });
+    const activeSearch = treeSearchValueRef.current;
+    if (activeSearch) {
+      model.setSearch(null);
+    }
     model.resetPaths({
       preparedInput: prepared,
       initialExpandedPaths: computeInitialExpandedPaths(paths),
     });
-    const activeSearch = treeSearchValueRef.current;
     if (activeSearch) {
-      model.setSearch(null);
       model.setSearch(activeSearch);
     }
   }, [model, paths, pathsKey]);
