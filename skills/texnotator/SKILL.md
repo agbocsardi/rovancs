@@ -1,0 +1,81 @@
+---
+name: texnotator
+description: Open plain-text, LaTeX, Markdown, Quarto, or source files in a local browser UI for human direct editing and text-anchored comments, or review git diffs across commits and working-tree changes with anchored feedback. Use when the user asks to annotate, review, mark up, edit together, or inspect diffs in texnotator, or when iterative human feedback on text files or past changes is needed.
+---
+
+# texnotator
+
+Use `texnotator` to hand plain-text files or git diffs to the user in a lightweight browser UI, collect their direct edits and text-anchored comments, and receive a structured Markdown report back in your context.
+
+## 1. Choose the Right Workflow
+
+| Workflow | MCP Tool | CLI Command | Use When |
+| --- | --- | --- | --- |
+| **Edit & Annotate** | `texnotator_open` | `texnotator edit <files...>` | The user wants to read, directly edit, and attach exact text-span comments on one or more plain-text files (`.tex`, `.md`, `.qmd`, `.txt`, code). |
+| **Review Changes** | `texnotator_review` | `texnotator review [--from <rev>] [--to <rev>] [files...]` | The user wants to inspect diffs across past commits, turns, or the working tree, anchor comments to additions or deletions, and optionally edit the current file version in the same session. |
+
+- Pass explicit file paths when the session should focus on specific files (e.g. `paper.tex`, `sections/intro.tex`).
+- In review mode, omit `--from` / `--to` to review default working-tree changes, or specify git revisions (e.g. `--from HEAD~3`, `--from main --to HEAD`) to compare specific commits.
+
+## 2. How to Launch
+
+### Prefer MCP Tools
+
+If `texnotator_open` or `texnotator_review` is available in your tool list, call it directly instead of shelling out:
+
+- `texnotator_open` — open specific file(s) in Edit & Annotate mode.
+- `texnotator_review` — open a git diff range (and optional file filter) in Review Changes mode.
+
+### CLI Fallback
+
+When MCP tools are not configured, run the CLI from the repository root:
+
+```bash
+texnotator edit paper.tex sections/methods.tex
+```
+
+```bash
+texnotator review --from HEAD~2
+```
+
+- **Blocking behavior:** The CLI opens the local browser UI and **blocks until the user clicks _Finish & Send to Agent_ or _Cancel_**.
+- **Timeouts:** Humans may spend several minutes reading, editing, and commenting. Run the CLI command with **no short timeout** (use an unbounded or long timeout) and wait for stdout rather than polling or killing the process early.
+- The structured feedback report is printed to stdout once the session ends.
+
+## 3. Interpret the Report & Act on It
+
+When the user completes a session, `texnotator` returns a structured Markdown report containing the action taken, any direct file edits, anchored comments, and an optional general note.
+
+### Action: `Finished` vs `Cancelled`
+
+- **`Cancelled`:** The user aborted the session. **No files on disk were modified.** Make no unrequested changes; ask the user how they would like to proceed if unclear.
+- **`Finished`:** Proceed through the sections below in order.
+
+### `## File Edits (already written to disk)`
+
+**Critical rule: `texnotator` writes the user's direct edits to disk before returning the report.**
+
+- The unified diff under `## File Edits (already written to disk)` is an **informational record of what the user changed themselves** during the session.
+- **Never revert, overwrite, or re-apply those diffs.**
+- **Re-read every edited file from disk** before making any follow-up edits so your line numbers and text matches reflect the user's saved version, not pre-session context.
+
+### `## Anchored Comments`
+
+Each comment is grouped by file and includes location metadata, a quoted passage, and the user's instruction or question:
+
+1. **Editor span comments** (`L<start>–L<end>`):
+   - Line numbers refer to the **post-edit file currently on disk**.
+   - Includes the exact `quote` and optional `contextBefore` / `contextAfter` snippets.
+2. **Diff comments** (`[additions|deletions, <fromRev>..<toRev>]`):
+   - Includes the diff side (`additions` or `deletions`), revision range, line numbers, and quoted lines.
+   - Comments anchored to **`deletions` or older commits** reference historical text that may no longer match the current file verbatim. Locate the corresponding passage in the current file on disk using the surrounding context and document structure before editing.
+
+**Applying comments cleanly:**
+
+- Verify every quote against the current file on disk before editing—especially when multiple comments touch nearby lines or when the user also edited the same file.
+- Address all comments and instructions in one coherent pass while preserving the user's direct edits and surrounding formatting (LaTeX commands, citations, cross-references, code style).
+- If a comment asks a question rather than requesting an edit, answer it directly in your reply without making speculative file changes.
+
+### `## General Note`
+
+- Treat the general note as session-wide guidance (tone, scope, priorities, or constraints) that applies across all follow-up edits and responses.

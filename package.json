@@ -6,6 +6,11 @@
   "bin": {
     "texnotator": "dist/server/cli.js"
   },
+  "files": [
+    "dist",
+    "skills",
+    "README.md"
+  ],
   "scripts": {
     "build": "npm run build:web && npm run build:server",
     "build:web": "vite build",
