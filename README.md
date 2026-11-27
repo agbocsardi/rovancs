@@ -75,7 +75,7 @@ This repository bundles an [Agent Skill](https://agentskills.io) at `skills/rova
 Install via the `skills` CLI:
 
 ```bash
-npx skills add <owner>/rovancs --skill rovancs
+npx skills add agbocsardi/rovancs --skill rovancs
 ```
 
 Or install via the built-in CLI helper (installs to `~/.agents/skills/rovancs` by default, or pass `--project` / `--dest <dir>`):

@@ -21,7 +21,7 @@ Use `rovancs` to hand plain-text files or git diffs to the user in a lightweight
 
 ### Prefer MCP Tools
 
-If `rovancs_open` or `rovancs_review` is available in your tool list, call it directly instead of shelling out:
+If `rovancs_open` or `rovancs_review` (or `mcp__rovancs__rovancs_open` / `mcp__rovancs__rovancs_review`) is available in your tool list—or discoverable via `tool_search`—call it directly instead of shelling out:
 
 - **`rovancs_open`** — open file(s) in Edit & Annotate mode.
   - `files` (`string[]`, optional): file paths to open and focus in the editor.
