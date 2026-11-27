@@ -3,7 +3,6 @@ import {
   FileTree,
   useFileTree,
   useFileTreeSearch,
-  useFileTreeSelection,
 } from "@pierre/trees/react";
 import {
   prepareFileTreeInput,
@@ -44,6 +43,21 @@ function toPierreGitStatus(status: FileChangeStatus): GitStatus | null {
     default:
       return null;
   }
+}
+
+function computeInitialExpandedPaths(paths: readonly string[]): string[] {
+  const expandAll = paths.length <= 60;
+  const dirs = new Set<string>();
+  for (const path of paths) {
+    const parts = path.split("/");
+    const maxDepth = expandAll ? parts.length - 1 : Math.min(2, parts.length - 1);
+    let current = "";
+    for (let i = 0; i < maxDepth; i++) {
+      current = current ? `${current}/${parts[i]}` : parts[i];
+      dirs.add(`${current}/`);
+    }
+  }
+  return Array.from(dirs);
 }
 
 export function FileTreePanel({
@@ -140,11 +154,12 @@ export function FileTreePanel({
   const selectedFileRef = useRef(selectedFile);
   selectedFileRef.current = selectedFile;
 
-  const treeSelection = useFileTreeSelection(model);
   const treeSearch = useFileTreeSearch(model);
+  const treeSearchValueRef = useRef(treeSearch.value);
+  treeSearchValueRef.current = treeSearch.value;
 
-  const prevPathsKeyRef = useRef<string>("");
   const pathsKey = useMemo(() => paths.join("\0"), [paths]);
+  const prevPathsKeyRef = useRef<string>(pathsKey);
 
   useEffect(() => {
     if (prevPathsKeyRef.current === pathsKey) return;
@@ -152,7 +167,15 @@ export function FileTreePanel({
     const prepared = prepareFileTreeInput(paths, {
       flattenEmptyDirectories: true,
     });
-    model.resetPaths({ preparedInput: prepared });
+    model.resetPaths({
+      preparedInput: prepared,
+      initialExpandedPaths: computeInitialExpandedPaths(paths),
+    });
+    const activeSearch = treeSearchValueRef.current;
+    if (activeSearch) {
+      model.setSearch(null);
+      model.setSearch(activeSearch);
+    }
   }, [model, paths, pathsKey]);
 
   useEffect(() => {
@@ -168,8 +191,7 @@ export function FileTreePanel({
 
   // Sync external selectedFile into the tree selection
   useEffect(() => {
-    if (!selectedFile || !filePathSet.has(selectedFile)) return;
-    if (treeSelection.includes(selectedFile)) return;
+    if (!selectedFile || !fileSetRef.current.has(selectedFile)) return;
     const item = model.getItem(selectedFile);
     if (item && !item.isSelected()) {
       for (const prev of model.getSelectedPaths()) {
@@ -177,7 +199,7 @@ export function FileTreePanel({
       }
       item.select();
     }
-  }, [model, selectedFile, filePathSet, treeSelection]);
+  }, [model, selectedFile, pathsKey]);
 
   // Sync external search box with @pierre/trees search
   useEffect(() => {

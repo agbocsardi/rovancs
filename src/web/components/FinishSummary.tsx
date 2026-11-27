@@ -9,7 +9,9 @@ export function FinishSummary({ result }: FinishSummaryProps) {
   const [copied, setCopied] = useState(false);
 
   const isCancelled = result.action === "cancel";
-  const writtenFiles = result.editedFiles.filter((f) => f.written);
+  const editedFiles = result.editedFiles;
+  const writtenFilesCount = editedFiles.filter((f) => f.written).length;
+  const allWritten = editedFiles.length === writtenFilesCount;
 
   const handleCopyReport = async () => {
     try {
@@ -40,9 +42,11 @@ export function FinishSummary({ result }: FinishSummaryProps) {
 
         <div className="tx-finish-stats">
           <div className="tx-finish-stat">
-            <span className="tx-finish-stat-value">{writtenFiles.length}</span>
+            <span className="tx-finish-stat-value">{editedFiles.length}</span>
             <span className="tx-finish-stat-label">
-              File{writtenFiles.length === 1 ? "" : "s"} written
+              {allWritten
+                ? `File${editedFiles.length === 1 ? "" : "s"} written`
+                : `File${editedFiles.length === 1 ? "" : "s"} edited`}
             </span>
           </div>
           <div className="tx-finish-stat">
@@ -57,13 +61,18 @@ export function FinishSummary({ result }: FinishSummaryProps) {
           </div>
         </div>
 
-        {writtenFiles.length > 0 && (
+        {editedFiles.length > 0 && (
           <div className="tx-finish-section">
             <div className="tx-finish-section-title">Modified files</div>
             <ul className="tx-finish-file-list">
-              {writtenFiles.map((file) => (
+              {editedFiles.map((file) => (
                 <li key={file.path} className="tx-finish-file-row">
-                  <span className="tx-finish-filepath">{file.path}</span>
+                  <span className="tx-finish-filepath">
+                    {file.path}
+                    {!file.written && (
+                      <span className="tx-muted-hint"> (not written to disk)</span>
+                    )}
+                  </span>
                   <span className="tx-finish-diffstat">
                     <span className="tx-stat-add">+{file.additions}</span>{" "}
                     <span className="tx-stat-del">−{file.deletions}</span>

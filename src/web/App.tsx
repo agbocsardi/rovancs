@@ -17,7 +17,7 @@ import {
   fetchSession,
   finishSession,
 } from "./api.js";
-import { buildSpanAnchor, resolveFinalCommentAnchors } from "./lib/anchors.js";
+import { buildSpanAnchor, relocateSpanInText, resolveFinalCommentAnchors } from "./lib/anchors.js";
 import { FileTreePanel } from "./components/FileTreePanel.js";
 import { DocumentEditor } from "./components/DocumentEditor.js";
 import { DiffReview } from "./components/DiffReview.js";
@@ -83,6 +83,7 @@ export function App() {
   baseContentsRef.current = baseContents;
   const draftContentsRef = useRef(draftContents);
   draftContentsRef.current = draftContents;
+  const fileLoadSeqRef = useRef(0);
 
   // Apply theme attribute to root html element
   useEffect(() => {
@@ -101,7 +102,7 @@ export function App() {
       .then((payload) => {
         if (cancelled) return;
         setSession(payload);
-        setMode(payload.mode);
+        setMode(payload.isGitRepo ? payload.mode : "edit");
         setFromRev(payload.defaultFromRev);
         setToRev(payload.defaultToRev);
         const first = payload.initialFile ?? payload.targetFiles[0] ?? payload.files[0]?.path ?? null;
@@ -118,7 +119,11 @@ export function App() {
 
   // Load file contents when selectedFile changes (in Edit mode, or pre-cache if needed)
   const ensureFileLoaded = useCallback(async (filePath: string): Promise<DocumentState | null> => {
+    const seq = ++fileLoadSeqRef.current;
+
     if (baseContentsRef.current.has(filePath)) {
+      setFileError(null);
+      setLoadingFilePath(null);
       return {
         path: filePath,
         baseContent: baseContentsRef.current.get(filePath)!,
@@ -135,20 +140,26 @@ export function App() {
         if (prev.has(filePath)) return prev;
         const next = new Map(prev);
         next.set(filePath, doc.baseContent);
+        baseContentsRef.current = next;
         return next;
       });
       setDraftContents((prev) => {
         if (prev.has(filePath)) return prev;
         const next = new Map(prev);
         next.set(filePath, doc.currentContent);
+        draftContentsRef.current = next;
         return next;
       });
       return doc;
     } catch (err: unknown) {
-      setFileError(err instanceof Error ? err.message : String(err));
+      if (fileLoadSeqRef.current === seq) {
+        setFileError(err instanceof Error ? err.message : String(err));
+      }
       return null;
     } finally {
-      setLoadingFilePath((curr) => (curr === filePath ? null : curr));
+      if (fileLoadSeqRef.current === seq) {
+        setLoadingFilePath((curr) => (curr === filePath ? null : curr));
+      }
     }
   }, []);
 
@@ -160,7 +171,7 @@ export function App() {
 
   // Fetch changed files when revision range changes (or when entering review mode)
   useEffect(() => {
-    if (!session) return;
+    if (!session || !session.isGitRepo) return;
     let cancelled = false;
     fetchRevisionDiffSummary(fromRev, toRev)
       .then((summary) => {
@@ -185,17 +196,27 @@ export function App() {
     }
   }, [mode, reviewShowAllFiles, reviewFiles, selectedFile]);
 
+  const effectiveReviewFile = useMemo(() => {
+    if (mode !== "review") return null;
+    if (!reviewShowAllFiles) {
+      if (reviewFiles.length === 0) return null;
+      if (!selectedFile || !reviewFiles.some((f) => f.path === selectedFile)) return null;
+    }
+    return selectedFile;
+  }, [mode, reviewShowAllFiles, reviewFiles, selectedFile]);
+
   // Fetch file diff in Review mode
   useEffect(() => {
-    if (mode !== "review" || !selectedFile) {
+    if (mode !== "review" || !effectiveReviewFile) {
       setDiffData(null);
+      setDiffLoading(false);
       return;
     }
     let cancelled = false;
     setDiffLoading(true);
     setDiffError(null);
 
-    fetchFileDiff(selectedFile, fromRev, toRev)
+    fetchFileDiff(effectiveReviewFile, fromRev, toRev)
       .then((res) => {
         if (cancelled) return;
         setDiffData(res);
@@ -212,7 +233,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [mode, selectedFile, fromRev, toRev]);
+  }, [mode, effectiveReviewFile, fromRev, toRev]);
 
   const dirtyFiles = useMemo(() => {
     const set = new Set<string>();
@@ -247,6 +268,10 @@ export function App() {
   }, [hasUnsavedWork, sessionResult]);
 
   const handleChangeContent = useCallback((filePath: string, nextContent: string) => {
+    if (draftContentsRef.current.get(filePath) === nextContent) return;
+    const synced = new Map(draftContentsRef.current);
+    synced.set(filePath, nextContent);
+    draftContentsRef.current = synced;
     setDraftContents((prev) => {
       if (prev.get(filePath) === nextContent) return prev;
       const next = new Map(prev);
@@ -256,7 +281,7 @@ export function App() {
   }, []);
 
   const handleSyncAnchors = useCallback(
-    (filePath: string, updates: { id: string; from: number; to: number }[]) => {
+    (filePath: string, updates: { id: string; from: number; to: number }[], nextDoc: string) => {
       if (updates.length === 0) return;
       const byId = new Map(updates.map((u) => [u.id, u]));
       setComments((prev) => {
@@ -265,25 +290,24 @@ export function App() {
           if (c.filePath !== filePath || c.anchor.kind !== "span") return c;
           const upd = byId.get(c.id);
           if (!upd) return c;
-          if (c.anchor.from === upd.from && c.anchor.to === upd.to) return c;
-          changed = true;
-          const latestText = draftContentsRef.current.get(filePath);
-          if (latestText !== undefined) {
-            const recomputed = buildSpanAnchor(latestText, upd.from, upd.to);
-            return {
-              ...c,
-              anchor: {
-                ...c.anchor,
-                ...recomputed,
-              },
-            };
+          const recomputed = buildSpanAnchor(nextDoc, upd.from, upd.to);
+          if (
+            c.anchor.from === recomputed.from &&
+            c.anchor.to === recomputed.to &&
+            c.anchor.startLine === recomputed.startLine &&
+            c.anchor.endLine === recomputed.endLine &&
+            c.anchor.quote === recomputed.quote &&
+            c.anchor.contextBefore === recomputed.contextBefore &&
+            c.anchor.contextAfter === recomputed.contextAfter
+          ) {
+            return c;
           }
+          changed = true;
           return {
             ...c,
             anchor: {
               ...c.anchor,
-              from: upd.from,
-              to: upd.to,
+              ...recomputed,
             },
           };
         });
@@ -296,10 +320,41 @@ export function App() {
   const handleResetFileDraft = useCallback((filePath: string) => {
     const base = baseContentsRef.current.get(filePath);
     if (base === undefined) return;
+    const synced = new Map(draftContentsRef.current);
+    synced.set(filePath, base);
+    draftContentsRef.current = synced;
     setDraftContents((prev) => {
       const next = new Map(prev);
       next.set(filePath, base);
       return next;
+    });
+    setComments((prev) => {
+      let changed = false;
+      const next = prev.map((c) => {
+        if (c.filePath !== filePath || c.anchor.kind !== "span") return c;
+        const relocated = relocateSpanInText(base, c.anchor);
+        const recomputed = buildSpanAnchor(base, relocated.from, relocated.to);
+        if (
+          c.anchor.from === recomputed.from &&
+          c.anchor.to === recomputed.to &&
+          c.anchor.startLine === recomputed.startLine &&
+          c.anchor.endLine === recomputed.endLine &&
+          c.anchor.quote === recomputed.quote &&
+          c.anchor.contextBefore === recomputed.contextBefore &&
+          c.anchor.contextAfter === recomputed.contextAfter
+        ) {
+          return c;
+        }
+        changed = true;
+        return {
+          ...c,
+          anchor: {
+            ...c.anchor,
+            ...recomputed,
+          },
+        };
+      });
+      return changed ? next : prev;
     });
   }, []);
 
@@ -495,10 +550,18 @@ export function App() {
           <button
             type="button"
             className={`tx-mode-tab ${mode === "review" ? "is-active" : ""}`}
-            onClick={() => setMode("review")}
+            disabled={!session.isGitRepo}
+            onClick={() => {
+              if (session.isGitRepo) setMode("review");
+            }}
+            title={
+              session.isGitRepo
+                ? "Review git revisions and diffs"
+                : "Git repository required for revision history"
+            }
           >
             Review
-            {reviewFiles.length > 0 && (
+            {session.isGitRepo && reviewFiles.length > 0 && (
               <span className="tx-tab-badge tx-tab-badge-neutral">{reviewFiles.length}</span>
             )}
           </button>
@@ -612,14 +675,14 @@ export function App() {
             )
           ) : (
             <DiffReview
-              filePath={selectedFile}
+              filePath={effectiveReviewFile}
               fromRev={fromRev}
               toRev={toRev}
               revisions={session.revisions}
               diffData={diffData}
               diffLoading={diffLoading}
               diffError={diffError}
-              draftContent={selectedFile ? draftContents.get(selectedFile) : undefined}
+              draftContent={effectiveReviewFile ? draftContents.get(effectiveReviewFile) : undefined}
               comments={comments}
               activeCommentId={activeCommentId}
               theme={theme}

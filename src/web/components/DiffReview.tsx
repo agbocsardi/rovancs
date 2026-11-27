@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MultiFileDiff } from "@pierre/diffs/react";
-import type { DiffLineAnnotation, SelectedLineRange } from "@pierre/diffs/react";
+import type { DiffLineAnnotation, FileContents, SelectedLineRange } from "@pierre/diffs/react";
 import type {
   CommentAnchor,
   CommentItem,
@@ -81,16 +81,40 @@ export function DiffReview({
     return diffData.newContent;
   }, [diffData, toRev, draftContent]);
 
+  const oldFile = useMemo<FileContents | null>(() => {
+    if (!filePath || effectiveOldContent === null) return null;
+    return {
+      name: filePath,
+      contents: effectiveOldContent,
+    };
+  }, [filePath, effectiveOldContent]);
+
+  const newFile = useMemo<FileContents | null>(() => {
+    if (!filePath || effectiveNewContent === null) return null;
+    return {
+      name: filePath,
+      contents: effectiveNewContent,
+    };
+  }, [filePath, effectiveNewContent]);
+
   const hasUnsavedDraft =
     toRev === "working" &&
     draftContent !== undefined &&
     diffData != null &&
     draftContent !== (diffData.newContent ?? "");
 
-  const commentsForFile = useMemo(() => {
+  const isDeletedInWorkingTree =
+    diffData?.status === "deleted" && toRev === "working";
+
+  const commentsForActiveDiff = useMemo(() => {
     if (!filePath) return [];
-    return comments.filter((c) => c.filePath === filePath);
-  }, [comments, filePath]);
+    return comments.filter(
+      (c) =>
+        c.filePath === filePath &&
+        c.anchor.fromRev === fromRev &&
+        c.anchor.toRev === toRev,
+    );
+  }, [comments, filePath, fromRev, toRev]);
 
   const openComposerForSelection = useCallback(
     (range: SelectedLineRange | null) => {
@@ -116,7 +140,7 @@ export function DiffReview({
   const lineAnnotations = useMemo<DiffLineAnnotation<DiffAnnotationMeta>[]>(() => {
     const items: DiffLineAnnotation<DiffAnnotationMeta>[] = [];
 
-    for (const c of commentsForFile) {
+    for (const c of commentsForActiveDiff) {
       const side: "additions" | "deletions" =
         c.anchor.side ?? (effectiveNewContent != null ? "additions" : "deletions");
       // Place annotation at the end line of its range so it sits right below the passage
@@ -148,7 +172,7 @@ export function DiffReview({
     }
 
     return items;
-  }, [commentsForFile, effectiveNewContent, pendingRange]);
+  }, [commentsForActiveDiff, effectiveNewContent, pendingRange]);
 
   const handleSubmitDiffComment = useCallback(() => {
     if (!filePath || !pendingRange) return;
@@ -445,8 +469,13 @@ export function DiffReview({
             <button
               type="button"
               className="tx-btn tx-btn-secondary tx-btn-sm"
+              disabled={isDeletedInWorkingTree}
               onClick={() => onEditCurrent(filePath)}
-              title="Open the current working version of this file in the editor"
+              title={
+                isDeletedInWorkingTree
+                  ? "This file was deleted in the working tree"
+                  : "Open the current working version of this file in the editor"
+              }
             >
               Edit current
             </button>
@@ -476,9 +505,10 @@ export function DiffReview({
       <div className="tx-diff-scroll">
         {!filePath ? (
           <div className="tx-empty-state">
-            <p className="tx-empty-title">No file selected</p>
+            <p className="tx-empty-title">No changed files in this range</p>
             <p className="tx-empty-sub">
-              Pick a changed file from the sidebar or switch revision endpoints above.
+              Switch revision endpoints above or toggle &ldquo;All&rdquo; in the sidebar to inspect
+              other files.
             </p>
           </div>
         ) : diffLoading ? (
@@ -515,27 +545,27 @@ export function DiffReview({
           </div>
         ) : (
           <div className="tx-diff-container">
-            {effectiveOldContent !== null && effectiveNewContent !== null ? (
+            {oldFile !== null && newFile !== null ? (
               <MultiFileDiff
-                oldFile={{ name: filePath, contents: effectiveOldContent }}
-                newFile={{ name: filePath, contents: effectiveNewContent }}
+                oldFile={oldFile}
+                newFile={newFile}
                 options={diffOptions}
                 lineAnnotations={overflowMode === "scroll" ? lineAnnotations : undefined}
                 selectedLines={selectedLines}
                 renderAnnotation={renderAnnotation}
               />
-            ) : effectiveOldContent === null && effectiveNewContent !== null ? (
+            ) : oldFile === null && newFile !== null ? (
               <MultiFileDiff
                 oldFile={null}
-                newFile={{ name: filePath, contents: effectiveNewContent }}
+                newFile={newFile}
                 options={diffOptions}
                 lineAnnotations={overflowMode === "scroll" ? lineAnnotations : undefined}
                 selectedLines={selectedLines}
                 renderAnnotation={renderAnnotation}
               />
-            ) : effectiveOldContent !== null && effectiveNewContent === null ? (
+            ) : oldFile !== null && newFile === null ? (
               <MultiFileDiff
-                oldFile={{ name: filePath, contents: effectiveOldContent }}
+                oldFile={oldFile}
                 newFile={null}
                 options={diffOptions}
                 lineAnnotations={overflowMode === "scroll" ? lineAnnotations : undefined}

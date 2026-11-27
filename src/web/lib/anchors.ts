@@ -141,6 +141,41 @@ export function resolveFinalCommentAnchors(
   });
 }
 
+export function findNearestQuoteSpan(
+  text: string,
+  quote: string,
+  preferredFrom: number,
+): { from: number; to: number } | null {
+  if (!quote) return null;
+  let bestIndex = -1;
+  let bestDistance = Infinity;
+  let searchFrom = 0;
+  while (searchFrom <= text.length) {
+    const idx = text.indexOf(quote, searchFrom);
+    if (idx === -1) break;
+    const distance = Math.abs(idx - preferredFrom);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestIndex = idx;
+    }
+    searchFrom = idx + 1;
+  }
+  if (bestIndex === -1) return null;
+  return { from: bestIndex, to: bestIndex + quote.length };
+}
+
+export function relocateSpanInText(
+  text: string,
+  anchor: CommentAnchor,
+): { from: number; to: number } {
+  const preferredFrom = anchor.from ?? 0;
+  if (anchor.quote) {
+    const found = findNearestQuoteSpan(text, anchor.quote, preferredFrom);
+    if (found) return found;
+  }
+  return clampSpan(text, preferredFrom, anchor.to ?? preferredFrom);
+}
+
 export function formatLineRange(anchor: CommentAnchor): string {
   return anchor.startLine === anchor.endLine
     ? `L${anchor.startLine}`

@@ -26,9 +26,9 @@ import {
 import { markdown } from "@codemirror/lang-markdown";
 import { stex } from "@codemirror/legacy-modes/mode/stex";
 import { tags } from "@lezer/highlight";
-import { MultiFileDiff } from "@pierre/diffs/react";
+import { MultiFileDiff, type FileContents } from "@pierre/diffs/react";
 import type { CommentAnchor, CommentItem } from "../../shared/types.js";
-import { buildSpanAnchor, clampSpan, formatLineRange } from "../lib/anchors.js";
+import { buildSpanAnchor, clampSpan, formatLineRange, relocateSpanInText } from "../lib/anchors.js";
 
 export interface AnchorSpan {
   id: string;
@@ -45,7 +45,11 @@ export interface DocumentEditorProps {
   jumpRequest: { commentId: string; nonce: number } | null;
   theme: "dark" | "light";
   onChangeContent: (filePath: string, nextContent: string) => void;
-  onSyncAnchors: (filePath: string, updates: { id: string; from: number; to: number }[]) => void;
+  onSyncAnchors: (
+    filePath: string,
+    updates: { id: string; from: number; to: number }[],
+    nextDoc: string,
+  ) => void;
   onAddComment: (filePath: string, body: string, anchor: CommentAnchor) => void;
   onSelectComment: (commentId: string | null) => void;
   onResetFileDraft: (filePath: string) => void;
@@ -259,6 +263,8 @@ export function DocumentEditor({
   const [composerRange, setComposerRange] = useState<{ from: number; to: number } | null>(null);
   const [composerBody, setComposerBody] = useState("");
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastHandledJumpNonceRef = useRef<number | null>(null);
+  const suppressingExternalSyncRef = useRef(false);
 
   // Refs for latest callbacks inside CodeMirror listeners
   const filePathRef = useRef(filePath);
@@ -275,6 +281,44 @@ export function DocumentEditor({
   onSelectCommentRef.current = onSelectComment;
 
   const isDirty = content !== baseContent;
+
+  // Never stay trapped in "Show my diff" when switching files or when the file is no longer dirty
+  useEffect(() => {
+    setShowMyDiff(false);
+  }, [filePath]);
+
+  useEffect(() => {
+    if (!isDirty && showMyDiff) {
+      setShowMyDiff(false);
+    }
+  }, [isDirty, showMyDiff]);
+
+  const myDiffOldFile = useMemo<FileContents>(
+    () => ({
+      name: `${filePath} (baseline)`,
+      contents: baseContent,
+    }),
+    [filePath, baseContent],
+  );
+
+  const myDiffNewFile = useMemo<FileContents>(
+    () => ({
+      name: `${filePath} (draft)`,
+      contents: content,
+    }),
+    [filePath, content],
+  );
+
+  const myDiffOptions = useMemo(
+    () => ({
+      theme: { dark: "pierre-dark", light: "pierre-light" } as const,
+      themeType: theme,
+      diffStyle: "split" as const,
+      overflow: "wrap" as const,
+      hunkSeparators: "line-info" as const,
+    }),
+    [theme],
+  );
 
   const spanCommentsForFile = useMemo(
     () =>
@@ -302,6 +346,11 @@ export function DocumentEditor({
       return;
     }
     const rect = surface.getBoundingClientRect();
+    // Hide the pill if the selection anchor scrolled out of the visible surface viewport
+    if (coords.bottom < rect.top || coords.top > rect.bottom) {
+      setSelectionPill(null);
+      return;
+    }
     const top = Math.max(8, Math.min(rect.height - 44, coords.top - rect.top - 40));
     const left = Math.max(16, Math.min(rect.width - 140, coords.left - rect.left));
     setSelectionPill({
@@ -397,21 +446,28 @@ export function DocumentEditor({
             void view;
             return false;
           },
+          scroll: (_event, view) => {
+            updateSelectionPillFromView(view);
+            return false;
+          },
         }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
-            const nextDoc = update.state.doc.toString();
-            onChangeContentRef.current(filePathRef.current, nextDoc);
+            if (!suppressingExternalSyncRef.current) {
+              const nextDoc = update.state.doc.toString();
+              onChangeContentRef.current(filePathRef.current, nextDoc);
 
-            const fieldState = update.state.field(anchorsField);
-            if (fieldState.spans.length > 0) {
-              onSyncAnchorsRef.current(
-                filePathRef.current,
-                fieldState.spans.map((s) => ({ id: s.id, from: s.from, to: s.to })),
-              );
+              const fieldState = update.state.field(anchorsField);
+              if (fieldState.spans.length > 0) {
+                onSyncAnchorsRef.current(
+                  filePathRef.current,
+                  fieldState.spans.map((s) => ({ id: s.id, from: s.from, to: s.to })),
+                  nextDoc,
+                );
+              }
             }
           }
-          if (update.selectionSet || update.docChanged) {
+          if (update.selectionSet || update.docChanged || update.geometryChanged) {
             updateSelectionPillFromView(update.view);
           }
         }),
@@ -448,11 +504,41 @@ export function DocumentEditor({
     if (!view || showMyDiff) return;
     const currentDoc = view.state.doc.toString();
     if (currentDoc !== content) {
-      view.dispatch({
-        changes: { from: 0, to: currentDoc.length, insert: content },
-      });
+      const relocatedSpans: AnchorSpan[] = commentsRef.current
+        .filter(
+          (c) =>
+            c.filePath === filePath &&
+            c.anchor.kind === "span" &&
+            c.anchor.from != null &&
+            c.anchor.to != null,
+        )
+        .map((c) => {
+          const relocated = relocateSpanInText(content, c.anchor);
+          return {
+            id: c.id,
+            from: relocated.from,
+            to: relocated.to,
+          };
+        });
+
+      suppressingExternalSyncRef.current = true;
+      try {
+        view.dispatch({
+          changes: { from: 0, to: currentDoc.length, insert: content },
+          effects: syncAnchorsEffect.of({
+            spans: relocatedSpans,
+            activeId: activeCommentIdRef.current,
+          }),
+        });
+      } finally {
+        suppressingExternalSyncRef.current = false;
+      }
+
+      if (relocatedSpans.length > 0) {
+        onSyncAnchorsRef.current(filePath, relocatedSpans, content);
+      }
     }
-  }, [content, showMyDiff]);
+  }, [content, filePath, showMyDiff]);
 
   // Sync comment list / activeCommentId into CodeMirror anchorsField decorations
   useEffect(() => {
@@ -477,14 +563,18 @@ export function DocumentEditor({
   // Handle jump-to-comment requests
   useEffect(() => {
     if (!jumpRequest) return;
-    const view = viewRef.current;
-    if (!view) return;
+    if (lastHandledJumpNonceRef.current === jumpRequest.nonce) return;
+
     const target = comments.find((c) => c.id === jumpRequest.commentId && c.filePath === filePath);
     if (!target) return;
 
     if (showMyDiff) {
       setShowMyDiff(false);
+      return;
     }
+
+    const view = viewRef.current;
+    if (!view) return;
 
     const docText = view.state.doc.toString();
     let from = 0;
@@ -500,6 +590,7 @@ export function DocumentEditor({
       to = line.to;
     }
 
+    lastHandledJumpNonceRef.current = jumpRequest.nonce;
     view.dispatch({
       selection: EditorSelection.range(from, to),
       effects: EditorView.scrollIntoView(from, { y: "center" }),
@@ -575,15 +666,9 @@ export function DocumentEditor({
         <div className="tx-diff-scroll">
           <div className="tx-diff-container">
             <MultiFileDiff
-              oldFile={{ name: `${filePath} (baseline)`, contents: baseContent }}
-              newFile={{ name: `${filePath} (draft)`, contents: content }}
-              options={{
-                theme: { dark: "pierre-dark", light: "pierre-light" },
-                themeType: theme,
-                diffStyle: "split",
-                overflow: "wrap",
-                hunkSeparators: "line-info",
-              }}
+              oldFile={myDiffOldFile}
+              newFile={myDiffNewFile}
+              options={myDiffOptions}
             />
           </div>
         </div>
