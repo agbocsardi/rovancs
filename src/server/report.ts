@@ -146,7 +146,7 @@ export function formatSessionReport(input: {
         ? "Saved (No Agent Action Needed)"
         : "Cancelled";
   lines.push(`# Rovancs Session ${statusLabel}`);
-  lines.push(`Workspace: \`${workspaceRoot}\``);
+  lines.push(`Workspace: ${formatInlineCode(workspaceRoot)}`);
 
   if (action === "save_only") {
     lines.push("");
@@ -164,7 +164,12 @@ export function formatSessionReport(input: {
 
   lines.push("");
   if (action === "finish" || action === "save_only") {
-    lines.push("## File Edits (already written to disk)");
+    const anyWritten = editedFiles.some((f) => f.written);
+    if (editedFiles.length > 0 && !anyWritten) {
+      lines.push("## File Edits (not written to disk — --no-write)");
+    } else {
+      lines.push("## File Edits (already written to disk)");
+    }
   } else {
     lines.push("## File Edits (discarded on cancel)");
   }
@@ -175,12 +180,12 @@ export function formatSessionReport(input: {
     for (const file of editedFiles) {
       const writeTag = file.written ? "written" : "not written";
       lines.push(
-        `- \`${file.path}\` (+${file.additions} / -${file.deletions}, ${writeTag})`,
+        `- ${formatInlineCode(file.path)} (+${file.additions} / -${file.deletions}, ${writeTag})`,
       );
     }
     for (const file of editedFiles) {
       lines.push("");
-      lines.push(`### \`${file.path}\``);
+      lines.push(`### ${formatInlineCode(file.path)}`);
       lines.push(chooseFence(file.patch.trimEnd(), "diff"));
     }
   }
@@ -207,7 +212,7 @@ export function formatSessionReport(input: {
       });
 
       lines.push("");
-      lines.push(`### \`${filePath}\``);
+      lines.push(`### ${formatInlineCode(filePath)}`);
 
       for (const item of sorted) {
         const meta = formatAnchorMeta(item);

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -40,6 +41,11 @@ const BINARY_EXTENSIONS = new Set([
   ".xz",
   ".7z",
   ".rar",
+  ".zst",
+  ".lz4",
+  ".br",
+  ".dmg",
+  ".iso",
   ".woff",
   ".woff2",
   ".ttf",
@@ -68,8 +74,36 @@ const BINARY_EXTENSIONS = new Set([
   ".a",
   ".sqlite",
   ".db",
+  ".pkl",
+  ".pickle",
+  ".pt",
+  ".pth",
+  ".onnx",
+  ".safetensors",
+  ".parquet",
+  ".feather",
+  ".arrow",
+  ".npy",
+  ".npz",
+  ".h5",
+  ".hdf5",
+  ".xlsx",
+  ".xls",
+  ".docx",
+  ".doc",
+  ".pptx",
+  ".ppt",
+  ".odt",
+  ".ods",
+  ".odp",
   ".DS_Store",
 ]);
+
+export type FileReadResult =
+  | { kind: "text"; content: string }
+  | { kind: "missing" }
+  | { kind: "binary" }
+  | { kind: "directory" };
 
 export interface HistoryProvider {
   readonly isGitRepo: boolean;
@@ -78,6 +112,7 @@ export interface HistoryProvider {
   listWorkspaceFiles(): Promise<TreeFileEntry[]>;
   listChangedFiles(fromRev: string, toRev: string): Promise<TreeFileEntry[]>;
   readFileAtRevision(relPath: string, revId: string): Promise<string | null>;
+  readFileStatusAtRevision(relPath: string, revId: string): Promise<FileReadResult>;
   hasCommits(): Promise<boolean>;
   hasStagedChanges(): Promise<boolean>;
   hasWorkingChanges(): Promise<boolean>;
@@ -91,12 +126,28 @@ export class UnsafePathError extends Error {
   }
 }
 
+export class InvalidRevisionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidRevisionError";
+  }
+}
+
 export function normalizeRelPath(inputPath: string): string {
   const forward = inputPath.replace(/\\/g, "/");
-  // Strip leading ./ segments while preserving plain names
-  const cleaned = path.posix.normalize(forward).replace(/^(\.\/)+/, "");
-  if (cleaned === ".") return "";
+  // Strip leading ./ segments and trailing slashes while preserving plain names
+  let cleaned = path.posix.normalize(forward).replace(/^(\.\/)+/, "");
+  if (cleaned.length > 1) {
+    cleaned = cleaned.replace(/\/+$/, "");
+  }
+  if (cleaned === "." || cleaned === "/") return "";
   return cleaned;
+}
+
+function hasForbiddenGitSegment(relPath: string): boolean {
+  return relPath
+    .split("/")
+    .some((seg) => seg.toLowerCase() === ".git");
 }
 
 async function assertPathWithinRoot(
@@ -190,9 +241,9 @@ async function canonicalizeAllowingMissing(
 
 /**
  * Validates that `relPath` stays strictly inside `workspaceRoot`.
- * Rejects empty paths, absolute paths, `..` traversal, NUL bytes, and symlink escapes
- * (including dangling symlinks and relative `..` inside symlink targets).
- * Returns both the normalized POSIX relative path and the resolved absolute path.
+ * Rejects empty paths, absolute paths, `..` traversal, `.git` segments, NUL bytes,
+ * and symlink escapes (including dangling symlinks and relative `..` inside symlink targets).
+ * Returns both the canonical workspace-relative POSIX path and the resolved absolute path.
  */
 export async function resolveSafePath(
   workspaceRoot: string,
@@ -209,8 +260,14 @@ export async function resolveSafePath(
     throw new UnsafePathError(`Absolute paths are not allowed: ${relPath}`);
   }
 
-  const normalized = path.posix.normalize(forward);
+  const stripped = forward.replace(/\/+$/, "");
+  if (!stripped) {
+    throw new UnsafePathError(`Invalid path: ${relPath}`);
+  }
+
+  const normalized = path.posix.normalize(stripped).replace(/\/+$/, "");
   if (
+    !normalized ||
     normalized === "." ||
     normalized === ".." ||
     normalized.startsWith("../") ||
@@ -220,6 +277,10 @@ export async function resolveSafePath(
   }
 
   const cleanRel = normalized.replace(/^\/+/, "");
+  if (!cleanRel || cleanRel === "." || hasForbiddenGitSegment(cleanRel)) {
+    throw new UnsafePathError(`Forbidden path: ${relPath}`);
+  }
+
   const rootReal = await fs.realpath(workspaceRoot);
   const candidateAbs = path.resolve(rootReal, ...cleanRel.split("/"));
 
@@ -243,6 +304,17 @@ export async function resolveSafePath(
     "Symlink target escapes workspace root",
   );
 
+  const canonicalRel = normalizeRelPath(path.relative(rootReal, canonicalAbs));
+  if (
+    !canonicalRel ||
+    canonicalRel === "." ||
+    canonicalRel === ".." ||
+    canonicalRel.startsWith("../") ||
+    hasForbiddenGitSegment(canonicalRel)
+  ) {
+    throw new UnsafePathError(`Forbidden resolved path: ${relPath}`);
+  }
+
   if (!exists && !allowMissing) {
     const enoent = new Error(
       `ENOENT: no such file or directory, open '${candidateAbs}'`,
@@ -251,7 +323,7 @@ export async function resolveSafePath(
     throw enoent;
   }
 
-  return { relPath: cleanRel, absPath: canonicalAbs };
+  return { relPath: canonicalRel, absPath: canonicalAbs };
 }
 
 function isLikelyBinaryPath(filePath: string): boolean {
@@ -261,12 +333,86 @@ function isLikelyBinaryPath(filePath: string): boolean {
   return BINARY_EXTENSIONS.has(ext);
 }
 
-function isProbablyBinaryBuffer(buf: Buffer): boolean {
-  const sampleLen = Math.min(buf.length, 8192);
-  for (let i = 0; i < sampleLen; i++) {
-    if (buf[i] === 0) return true;
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+export function decodeUtf8TextOrNull(buf: Buffer): string | null {
+  if (buf.includes(0)) return null;
+  try {
+    return strictUtf8Decoder.decode(buf);
+  } catch {
+    return null;
   }
-  return false;
+}
+
+async function readWorkingFileStatus(absPath: string): Promise<FileReadResult> {
+  try {
+    const stat = await fs.stat(absPath);
+    if (stat.isDirectory()) {
+      return { kind: "directory" };
+    }
+    const buf = await fs.readFile(absPath);
+    const decoded = decodeUtf8TextOrNull(buf);
+    if (decoded === null) {
+      return { kind: "binary" };
+    }
+    return { kind: "text", content: decoded };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { kind: "missing" };
+    }
+    if (code === "EISDIR") {
+      return { kind: "directory" };
+    }
+    throw err;
+  }
+}
+
+async function isEditableWorkspaceFile(
+  rootReal: string,
+  relPath: string,
+  options: { allowMissing?: boolean } = {},
+): Promise<boolean> {
+  if (!relPath || isLikelyBinaryPath(relPath) || hasForbiddenGitSegment(relPath)) {
+    return false;
+  }
+  const candidateAbs = path.resolve(rootReal, ...relPath.split("/"));
+  let lstat: Awaited<ReturnType<typeof fs.lstat>>;
+  try {
+    lstat = await fs.lstat(candidateAbs);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" && options.allowMissing) {
+      return true;
+    }
+    return false;
+  }
+
+  if (lstat.isDirectory()) {
+    return false;
+  }
+
+  if (lstat.isSymbolicLink()) {
+    try {
+      const targetReal = await fs.realpath(candidateAbs);
+      if (targetReal !== rootReal && !targetReal.startsWith(rootReal + path.sep)) {
+        return false;
+      }
+      const targetRel = normalizeRelPath(path.relative(rootReal, targetReal));
+      if (!targetRel || hasForbiddenGitSegment(targetRel)) {
+        return false;
+      }
+      const targetStat = await fs.stat(targetReal);
+      if (!targetStat.isFile()) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return lstat.isFile();
 }
 
 async function runGit(
@@ -341,7 +487,7 @@ function validateRevisionToken(revId: string): string {
     /[\s\0]/.test(trimmed) ||
     trimmed.includes("..")
   ) {
-    throw new Error(`Invalid revision identifier: ${revId}`);
+    throw new InvalidRevisionError(`Invalid revision identifier: ${revId}`);
   }
   return trimmed;
 }
@@ -388,8 +534,11 @@ function parseNullSeparatedNameStatus(raw: string): TreeFileEntry[] {
       const oldPath = tokens[i++];
       const newPath = tokens[i++];
       if (newPath) {
+        const normNew = normalizeRelPath(newPath);
+        const normOld = oldPath ? normalizeRelPath(oldPath) : undefined;
         entries.push({
-          path: normalizeRelPath(newPath),
+          path: normNew,
+          ...(normOld && normOld !== normNew ? { oldPath: normOld } : {}),
           status: ch === "R" ? "renamed" : "added",
         });
       } else if (oldPath) {
@@ -458,10 +607,47 @@ export class GitHistoryProvider implements HistoryProvider {
     for (const entry of entries) {
       const localPath = this.fromRepoRelPath(entry.path);
       if (!localPath) continue;
-      if (isLikelyBinaryPath(localPath)) continue;
-      out.push({ ...entry, path: localPath });
+      if (isLikelyBinaryPath(localPath) || hasForbiddenGitSegment(localPath)) continue;
+      let oldPath: string | undefined;
+      if (entry.oldPath) {
+        const strippedOld = this.fromRepoRelPath(entry.oldPath);
+        if (strippedOld && !hasForbiddenGitSegment(strippedOld)) {
+          oldPath = strippedOld;
+        }
+      }
+      out.push({
+        ...entry,
+        path: localPath,
+        ...(oldPath ? { oldPath } : { oldPath: undefined }),
+      });
     }
     return out;
+  }
+
+  private async ensureCommitRevisionExists(
+    revToken: string,
+    hasHead: boolean,
+  ): Promise<string> {
+    if (
+      revToken === WORKING_REV ||
+      revToken === STAGED_REV ||
+      revToken === EMPTY_REV
+    ) {
+      return revToken;
+    }
+    if (!hasHead && revToken === "HEAD") {
+      return EMPTY_TREE_HASH;
+    }
+    const res = await runGit(this.workspaceRoot, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `${revToken}^{commit}`,
+    ]);
+    if (res.exitCode !== 0 || !res.stdout.trim()) {
+      throw new InvalidRevisionError(`Unknown revision: ${revToken}`);
+    }
+    return res.stdout.trim();
   }
 
   async hasCommits(): Promise<boolean> {
@@ -538,40 +724,42 @@ export class GitHistoryProvider implements HistoryProvider {
     }
 
     const hasHead = await this.hasCommits();
-    if (!hasHead) {
-      return revisions;
+    if (hasHead) {
+      // Use ASCII record/unit separators so subjects with tabs/pipes parse cleanly
+      const format = "%H%x1f%h%x1f%s%x1f%aI%x1f%P%x1e";
+      const res = await runGit(this.workspaceRoot, [
+        "log",
+        `-n`,
+        String(limit),
+        `--format=${format}`,
+      ]);
+
+      if (res.exitCode === 0) {
+        const records = res.stdout.split("\x1e");
+        for (const record of records) {
+          const trimmed = record.replace(/^\n+/, "");
+          if (!trimmed) continue;
+          const [id, shortHash, subject, timestamp, parentsStr] = trimmed.split("\x1f");
+          if (!id || !shortHash) continue;
+          const firstParent = parentsStr?.trim().split(/\s+/)[0] || null;
+          revisions.push({
+            id,
+            shortHash,
+            label: `${shortHash} ${subject ?? ""}`.trim(),
+            summary: subject ?? "",
+            timestamp: timestamp ?? "",
+            kind: "commit",
+            parentId: firstParent,
+          });
+        }
+      }
     }
 
-    // Use ASCII record/unit separators so subjects with tabs/pipes parse cleanly
-    const format = "%H%x1f%h%x1f%s%x1f%aI%x1f%P%x1e";
-    const res = await runGit(this.workspaceRoot, [
-      "log",
-      `-n`,
-      String(limit),
-      `--format=${format}`,
-    ]);
-
-    if (res.exitCode !== 0) {
-      return revisions;
-    }
-
-    const records = res.stdout.split("\x1e");
-    for (const record of records) {
-      const trimmed = record.replace(/^\n+/, "");
-      if (!trimmed) continue;
-      const [id, shortHash, subject, timestamp, parentsStr] = trimmed.split("\x1f");
-      if (!id || !shortHash) continue;
-      const firstParent = parentsStr?.trim().split(/\s+/)[0] || null;
-      revisions.push({
-        id,
-        shortHash,
-        label: `${shortHash} ${subject ?? ""}`.trim(),
-        summary: subject ?? "",
-        timestamp: timestamp ?? "",
-        kind: "commit",
-        parentId: firstParent,
-      });
-    }
+    revisions.push({
+      id: EMPTY_REV,
+      label: "Empty tree (initial)",
+      kind: "empty",
+    });
 
     return revisions;
   }
@@ -602,18 +790,31 @@ export class GitHistoryProvider implements HistoryProvider {
       }
       const localPath = this.fromRepoRelPath(rawPath);
       if (localPath) {
-        statusMap.set(localPath, status);
+        const prev = statusMap.get(localPath);
+        // When `git rm --cached <file>` is run, git emits both `D  file` and `?? file`.
+        // The file still exists on disk as untracked rather than deleted from working tree.
+        if ((prev === "deleted" && status === "untracked") || (prev === "untracked" && status === "deleted")) {
+          statusMap.set(localPath, "untracked");
+        } else {
+          statusMap.set(localPath, status);
+        }
       }
     }
     return statusMap;
   }
 
   async listWorkspaceFiles(): Promise<TreeFileEntry[]> {
-    const [lsRes, statusMap] = await Promise.all([
+    const [stageRes, othersRes, statusMap] = await Promise.all([
+      runGit(this.workspaceRoot, [
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        ".",
+      ]),
       runGit(this.workspaceRoot, [
         "ls-files",
         "-z",
-        "--cached",
         "--others",
         "--exclude-standard",
         "--",
@@ -623,22 +824,72 @@ export class GitHistoryProvider implements HistoryProvider {
     ]);
 
     const entries = new Map<string, TreeFileEntry>();
+    const submodulePaths = new Set<string>();
+    const cachedCandidates: string[] = [];
 
-    if (lsRes.exitCode === 0) {
-      const files = lsRes.stdout.split("\0").filter((f) => f.length > 0);
+    if (stageRes.exitCode === 0) {
+      const records = stageRes.stdout.split("\0").filter((r) => r.length > 0);
+      for (const record of records) {
+        const tabIdx = record.indexOf("\t");
+        if (tabIdx === -1) continue;
+        const meta = record.slice(0, tabIdx);
+        const file = record.slice(tabIdx + 1);
+        const mode = meta.split(/\s+/)[0];
+        const localPath = normalizeRelPath(file);
+        if (!localPath) continue;
+        if (mode === "160000") {
+          submodulePaths.add(localPath);
+          continue;
+        }
+        if (isLikelyBinaryPath(localPath) || hasForbiddenGitSegment(localPath)) {
+          continue;
+        }
+        cachedCandidates.push(localPath);
+      }
+    }
+
+    const othersCandidates: string[] = [];
+    if (othersRes.exitCode === 0) {
+      const files = othersRes.stdout.split("\0").filter((f) => f.length > 0);
       for (const file of files) {
         const localPath = normalizeRelPath(file);
-        if (!localPath || isLikelyBinaryPath(localPath)) continue;
-        entries.set(localPath, {
-          path: localPath,
-          status: statusMap.get(localPath) ?? "unchanged",
-        });
+        if (!localPath || submodulePaths.has(localPath)) continue;
+        if (isLikelyBinaryPath(localPath) || hasForbiddenGitSegment(localPath)) {
+          continue;
+        }
+        othersCandidates.push(localPath);
       }
+    }
+
+    for (const localPath of cachedCandidates) {
+      if (entries.has(localPath)) continue;
+      const status = statusMap.get(localPath) ?? "unchanged";
+      const editable = await isEditableWorkspaceFile(this.workspaceRoot, localPath, {
+        allowMissing: status === "deleted",
+      });
+      if (!editable) continue;
+      entries.set(localPath, { path: localPath, status });
+    }
+
+    for (const localPath of othersCandidates) {
+      if (entries.has(localPath)) continue;
+      const editable = await isEditableWorkspaceFile(this.workspaceRoot, localPath);
+      if (!editable) continue;
+      entries.set(localPath, {
+        path: localPath,
+        status: statusMap.get(localPath) ?? "untracked",
+      });
     }
 
     // Ensure deleted files still appear in the tree with "deleted" status
     for (const [filePath, status] of statusMap.entries()) {
-      if (status === "deleted" && !isLikelyBinaryPath(filePath)) {
+      if (
+        status === "deleted" &&
+        !entries.has(filePath) &&
+        !submodulePaths.has(filePath) &&
+        !isLikelyBinaryPath(filePath) &&
+        !hasForbiddenGitSegment(filePath)
+      ) {
         entries.set(filePath, { path: filePath, status });
       }
     }
@@ -658,12 +909,159 @@ export class GitHistoryProvider implements HistoryProvider {
       ".",
     ]);
     if (res.exitCode !== 0) return [];
-    return res.stdout
+    const rawPaths = res.stdout
       .split("\0")
       .filter((p) => p.length > 0)
-      .map((p) => normalizeRelPath(p))
-      .filter((p) => p.length > 0 && !isLikelyBinaryPath(p))
-      .map((p) => ({ path: p, status: "untracked" as const }));
+      .map((p) => normalizeRelPath(p));
+    const entries: TreeFileEntry[] = [];
+    for (const p of rawPaths) {
+      if (!p) continue;
+      const editable = await isEditableWorkspaceFile(this.workspaceRoot, p);
+      if (!editable) continue;
+      entries.push({ path: p, status: "untracked" });
+    }
+    return entries;
+  }
+
+  private async getSubmodulePathsAtTree(treeish: string): Promise<Set<string>> {
+    const res = await runGit(this.workspaceRoot, [
+      "ls-tree",
+      "-r",
+      "-z",
+      treeish,
+      "--",
+      ".",
+    ]);
+    const out = new Set<string>();
+    if (res.exitCode !== 0) return out;
+    for (const rec of res.stdout.split("\0")) {
+      if (!rec) continue;
+      const tabIdx = rec.indexOf("\t");
+      if (tabIdx === -1) continue;
+      const meta = rec.slice(0, tabIdx);
+      const mode = meta.split(/\s+/)[0];
+      if (mode === "160000") {
+        const local = normalizeRelPath(rec.slice(tabIdx + 1));
+        if (local) out.add(local);
+      }
+    }
+    return out;
+  }
+
+  private async getIndexSubmodulePaths(): Promise<Set<string>> {
+    const res = await runGit(this.workspaceRoot, [
+      "ls-files",
+      "--stage",
+      "-z",
+      "--",
+      ".",
+    ]);
+    const out = new Set<string>();
+    if (res.exitCode !== 0) return out;
+    for (const rec of res.stdout.split("\0")) {
+      if (!rec) continue;
+      const tabIdx = rec.indexOf("\t");
+      if (tabIdx === -1) continue;
+      const mode = rec.slice(0, tabIdx).split(/\s+/)[0];
+      if (mode === "160000") {
+        const local = normalizeRelPath(rec.slice(tabIdx + 1));
+        if (local) out.add(local);
+      }
+    }
+    return out;
+  }
+
+  private async excludeSubmodules(
+    entries: TreeFileEntry[],
+    revs: string[],
+  ): Promise<TreeFileEntry[]> {
+    if (entries.length === 0) return entries;
+    const subSets = await Promise.all(
+      revs.map(async (r) => {
+        if (r === EMPTY_REV || r === EMPTY_TREE_HASH) return new Set<string>();
+        if (r === WORKING_REV || r === STAGED_REV) {
+          return this.getIndexSubmodulePaths();
+        }
+        return this.getSubmodulePathsAtTree(r);
+      }),
+    );
+    const allSubs = new Set<string>();
+    for (const s of subSets) {
+      for (const p of s) allSubs.add(p);
+    }
+    if (allSubs.size === 0) return entries;
+    return entries.filter((e) => !allSubs.has(e.path));
+  }
+
+  private async readBlobBufferAtCommitOrIndex(
+    relPath: string,
+    rev: string,
+  ): Promise<Buffer | null> {
+    const repoRel = this.toRepoRelPath(relPath);
+    const spec = rev === STAGED_REV ? `:${repoRel}` : `${rev}:${repoRel}`;
+    const res = await runGitBuffer(this.workspaceRoot, ["cat-file", "blob", spec]);
+    if (res.exitCode !== 0) return null;
+    return res.stdout;
+  }
+
+  private async reconcileRmCachedWithWorking(
+    tracked: TreeFileEntry[],
+    untracked: TreeFileEntry[],
+    commitRev: string,
+    reverse: boolean,
+  ): Promise<TreeFileEntry[]> {
+    const untrackedSet = new Set(untracked.map((u) => u.path));
+    const adjustedTracked: TreeFileEntry[] = [];
+    const handledUntracked = new Set<string>();
+
+    for (const entry of tracked) {
+      // `git rm --cached <file>` causes `git diff <commit>` to emit `D <file>`
+      // (or `A <file>` with `-R`) even though `<file>` still exists untracked on disk.
+      const isRmCachedCandidate =
+        (!reverse && entry.status === "deleted" && untrackedSet.has(entry.path)) ||
+        (reverse && entry.status === "added" && untrackedSet.has(entry.path));
+
+      if (isRmCachedCandidate) {
+        handledUntracked.add(entry.path);
+        const safe = await resolveSafePath(this.workspaceRoot, entry.path).catch(
+          () => null,
+        );
+        if (!safe) continue;
+        let diskBuf: Buffer | null = null;
+        try {
+          const stat = await fs.stat(safe.absPath);
+          if (stat.isFile()) {
+            diskBuf = await fs.readFile(safe.absPath);
+          }
+        } catch {
+          diskBuf = null;
+        }
+        if (diskBuf === null) {
+          adjustedTracked.push(entry);
+          continue;
+        }
+        const commitBuf = await this.readBlobBufferAtCommitOrIndex(
+          safe.relPath,
+          commitRev,
+        );
+        if (commitBuf !== null && commitBuf.equals(diskBuf)) {
+          // Content on disk is identical to commitRev — not changed between commitRev and working
+          continue;
+        }
+        adjustedTracked.push({ path: entry.path, status: "modified" });
+        continue;
+      }
+
+      adjustedTracked.push(entry);
+    }
+
+    const remainingUntracked = untracked
+      .filter((u) => !handledUntracked.has(u.path))
+      .map((u) =>
+        reverse ? { path: u.path, status: "deleted" as const } : u,
+      );
+
+    return mergeFileEntries(adjustedTracked, remainingUntracked);
   }
 
   async listChangedFiles(
@@ -673,12 +1071,15 @@ export class GitHistoryProvider implements HistoryProvider {
     const from = validateRevisionToken(fromRev);
     const to = validateRevisionToken(toRev);
 
+    const hasHead = await this.hasCommits();
+    const resolvedFrom = await this.ensureCommitRevisionExists(from, hasHead);
+    const resolvedTo = await this.ensureCommitRevisionExists(to, hasHead);
+
     if (from === to) {
       return [];
     }
 
-    const fromTreeish = from === EMPTY_REV ? EMPTY_TREE_HASH : from;
-    const hasHead = await this.hasCommits();
+    const fromTreeish = from === EMPTY_REV ? EMPTY_TREE_HASH : resolvedFrom;
 
     // Case: toRev === "working"
     if (to === WORKING_REV) {
@@ -698,16 +1099,19 @@ export class GitHistoryProvider implements HistoryProvider {
               )
             : [];
         const untracked = await this.listUntrackedEntries();
-        return mergeFileEntries(tracked, untracked);
+        const merged = mergeFileEntries(tracked, untracked);
+        return this.excludeSubmodules(merged, [STAGED_REV]);
       }
 
       if (from === EMPTY_REV || !hasHead) {
-        // Everything in working tree vs empty
+        // Everything in working tree vs empty (exclude deleted entries)
         const ws = await this.listWorkspaceFiles();
-        return ws.map((e) => ({
-          path: e.path,
-          status: e.status === "untracked" ? "untracked" : "added",
-        }));
+        return ws
+          .filter((e) => e.status !== "deleted")
+          .map((e) => ({
+            path: e.path,
+            status: e.status === "untracked" ? "untracked" : "added",
+          }));
       }
 
       const diffRes = await runGit(this.workspaceRoot, [
@@ -726,7 +1130,13 @@ export class GitHistoryProvider implements HistoryProvider {
             )
           : [];
       const untracked = await this.listUntrackedEntries();
-      return mergeFileEntries(tracked, untracked);
+      const reconciled = await this.reconcileRmCachedWithWorking(
+        tracked,
+        untracked,
+        fromTreeish,
+        false,
+      );
+      return this.excludeSubmodules(reconciled, [fromTreeish, WORKING_REV]);
     }
 
     // Case: toRev === "staged"
@@ -751,24 +1161,8 @@ export class GitHistoryProvider implements HistoryProvider {
         const untrackedDeleted = (await this.listUntrackedEntries()).map(
           (entry) => ({ path: entry.path, status: "deleted" as const }),
         );
-        return mergeFileEntries(tracked, untrackedDeleted);
-      }
-      if (!hasHead && from === "HEAD") {
-        const diffRes = await runGit(this.workspaceRoot, [
-          "diff",
-          "--cached",
-          "--name-status",
-          "-M",
-          "-z",
-          EMPTY_TREE_HASH,
-          "--",
-          ".",
-        ]);
-        return diffRes.exitCode === 0
-          ? this.filterAndStripPrefix(
-              parseNullSeparatedNameStatus(diffRes.stdout),
-            )
-          : [];
+        const merged = mergeFileEntries(tracked, untrackedDeleted);
+        return this.excludeSubmodules(merged, [STAGED_REV]);
       }
       const args = [
         "diff",
@@ -776,16 +1170,18 @@ export class GitHistoryProvider implements HistoryProvider {
         "--name-status",
         "-M",
         "-z",
-        ...(from === EMPTY_REV ? [EMPTY_TREE_HASH] : [fromTreeish]),
+        fromTreeish,
         "--",
         ".",
       ];
       const diffRes = await runGit(this.workspaceRoot, args);
-      return diffRes.exitCode === 0
-        ? this.filterAndStripPrefix(
-            parseNullSeparatedNameStatus(diffRes.stdout),
-          )
-        : [];
+      const tracked =
+        diffRes.exitCode === 0
+          ? this.filterAndStripPrefix(
+              parseNullSeparatedNameStatus(diffRes.stdout),
+            )
+          : [];
+      return this.excludeSubmodules(tracked, [fromTreeish, STAGED_REV]);
     }
 
     // Case: fromRev === "working" or "staged" -> commit B (or EMPTY)
@@ -802,7 +1198,7 @@ export class GitHistoryProvider implements HistoryProvider {
         "--name-status",
         "-M",
         "-z",
-        to,
+        resolvedTo,
         "--",
         ".",
       ]);
@@ -812,15 +1208,18 @@ export class GitHistoryProvider implements HistoryProvider {
               parseNullSeparatedNameStatus(diffRes.stdout),
             )
           : [];
-      const untrackedDeleted = (await this.listUntrackedEntries()).map(
-        (entry) => ({ path: entry.path, status: "deleted" as const }),
+      const untracked = await this.listUntrackedEntries();
+      const reconciled = await this.reconcileRmCachedWithWorking(
+        tracked,
+        untracked,
+        resolvedTo,
+        true,
       );
-      return mergeFileEntries(tracked, untrackedDeleted);
+      return this.excludeSubmodules(reconciled, [WORKING_REV, resolvedTo]);
     }
 
     if (from === STAGED_REV) {
-      const targetTreeish =
-        to === EMPTY_REV || (!hasHead && to === "HEAD") ? EMPTY_TREE_HASH : to;
+      const targetTreeish = to === EMPTY_REV ? EMPTY_TREE_HASH : resolvedTo;
       const diffRes = await runGit(this.workspaceRoot, [
         "diff",
         "-R",
@@ -832,80 +1231,80 @@ export class GitHistoryProvider implements HistoryProvider {
         "--",
         ".",
       ]);
-      return diffRes.exitCode === 0
-        ? this.filterAndStripPrefix(
-            parseNullSeparatedNameStatus(diffRes.stdout),
-          )
-        : [];
+      const tracked =
+        diffRes.exitCode === 0
+          ? this.filterAndStripPrefix(
+              parseNullSeparatedNameStatus(diffRes.stdout),
+            )
+          : [];
+      return this.excludeSubmodules(tracked, [STAGED_REV, targetTreeish]);
     }
 
-    // Case: commit A (or EMPTY) -> commit B
-    if (to === EMPTY_REV) {
-      const diffRes = await runGit(this.workspaceRoot, [
-        "diff",
-        "--name-status",
-        "-M",
-        "-z",
-        fromTreeish,
-        EMPTY_TREE_HASH,
-        "--",
-        ".",
-      ]);
-      return diffRes.exitCode === 0
-        ? this.filterAndStripPrefix(
-            parseNullSeparatedNameStatus(diffRes.stdout),
-          )
-        : [];
-    }
-
+    // Case: commit A (or EMPTY) -> commit B (or EMPTY)
+    const toTreeish = to === EMPTY_REV ? EMPTY_TREE_HASH : resolvedTo;
     const diffRes = await runGit(this.workspaceRoot, [
       "diff",
       "--name-status",
       "-M",
       "-z",
       fromTreeish,
-      to,
+      toTreeish,
       "--",
       ".",
     ]);
-    return diffRes.exitCode === 0
-      ? this.filterAndStripPrefix(parseNullSeparatedNameStatus(diffRes.stdout))
-      : [];
+    const tracked =
+      diffRes.exitCode === 0
+        ? this.filterAndStripPrefix(parseNullSeparatedNameStatus(diffRes.stdout))
+        : [];
+    return this.excludeSubmodules(tracked, [fromTreeish, toTreeish]);
+  }
+
+  async readFileStatusAtRevision(
+    relPath: string,
+    revId: string,
+  ): Promise<FileReadResult> {
+    const safe = await resolveSafePath(this.workspaceRoot, relPath);
+    const rev = validateRevisionToken(revId);
+
+    if (rev === EMPTY_REV) {
+      return { kind: "missing" };
+    }
+
+    if (rev === WORKING_REV) {
+      return readWorkingFileStatus(safe.absPath);
+    }
+
+    const hasHead = await this.hasCommits();
+    const resolvedRev = await this.ensureCommitRevisionExists(rev, hasHead);
+    if (resolvedRev === EMPTY_TREE_HASH) {
+      return { kind: "missing" };
+    }
+
+    const repoRel = this.toRepoRelPath(safe.relPath);
+    const spec =
+      resolvedRev === STAGED_REV ? `:${repoRel}` : `${resolvedRev}:${repoRel}`;
+    // Use `git cat-file blob <spec>` so trees/submodules are never dumped as text
+    const res = await runGitBuffer(this.workspaceRoot, [
+      "cat-file",
+      "blob",
+      spec,
+    ]);
+    if (res.exitCode !== 0) {
+      return { kind: "missing" };
+    }
+    const decoded = decodeUtf8TextOrNull(res.stdout);
+    if (decoded === null) {
+      return { kind: "binary" };
+    }
+    return { kind: "text", content: decoded };
   }
 
   async readFileAtRevision(
     relPath: string,
     revId: string,
   ): Promise<string | null> {
-    const safe = await resolveSafePath(this.workspaceRoot, relPath);
-    const rev = validateRevisionToken(revId);
-
-    if (rev === EMPTY_REV) {
-      return null;
-    }
-
-    if (rev === WORKING_REV) {
-      try {
-        const buf = await fs.readFile(safe.absPath);
-        if (isProbablyBinaryBuffer(buf)) return null;
-        return buf.toString("utf8");
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "EISDIR") return null;
-        throw err;
-      }
-    }
-
-    const repoRel = this.toRepoRelPath(safe.relPath);
-    const spec = rev === STAGED_REV ? `:${repoRel}` : `${rev}:${repoRel}`;
-    const res = await runGitBuffer(this.workspaceRoot, ["show", spec]);
-    if (res.exitCode !== 0) {
-      return null;
-    }
-    if (isProbablyBinaryBuffer(res.stdout)) {
-      return null;
-    }
-    return res.stdout.toString("utf8");
+    const result = await this.readFileStatusAtRevision(relPath, revId);
+    return result.kind === "text" ? result.content : null;
   }
 }
 
@@ -930,7 +1329,8 @@ export class NoGitHistoryProvider implements HistoryProvider {
   }
 
   async resolveRevisionId(revId: string): Promise<string | null> {
-    if (revId === WORKING_REV || revId === EMPTY_REV) return revId;
+    const token = validateRevisionToken(revId);
+    if (token === WORKING_REV || token === EMPTY_REV) return token;
     return null;
   }
 
@@ -946,8 +1346,19 @@ export class NoGitHistoryProvider implements HistoryProvider {
 
   async listWorkspaceFiles(): Promise<TreeFileEntry[]> {
     const entries: TreeFileEntry[] = [];
+    const seen = new Set<string>();
     const walk = async (dirAbs: string, prefixRel: string): Promise<void> => {
-      const dirents = await fs.readdir(dirAbs, { withFileTypes: true });
+      let dirents: Dirent[];
+      try {
+        dirents = await fs.readdir(dirAbs, { withFileTypes: true });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EACCES" || code === "EPERM" || code === "ENOENT") {
+          return;
+        }
+        throw err;
+      }
+
       for (const d of dirents) {
         if (IGNORED_DIRS.has(d.name)) continue;
         const rel = prefixRel ? `${prefixRel}/${d.name}` : d.name;
@@ -955,8 +1366,17 @@ export class NoGitHistoryProvider implements HistoryProvider {
         if (d.isDirectory()) {
           await walk(abs, rel);
         } else if (d.isFile()) {
-          if (isLikelyBinaryPath(rel)) continue;
-          entries.push({ path: rel, status: "unchanged" });
+          if (isLikelyBinaryPath(rel) || hasForbiddenGitSegment(rel)) continue;
+          if (!seen.has(rel)) {
+            seen.add(rel);
+            entries.push({ path: rel, status: "unchanged" });
+          }
+        } else if (d.isSymbolicLink()) {
+          const editable = await isEditableWorkspaceFile(this.workspaceRoot, rel);
+          if (editable && !seen.has(rel)) {
+            seen.add(rel);
+            entries.push({ path: rel, status: "unchanged" });
+          }
         }
       }
     };
@@ -965,27 +1385,54 @@ export class NoGitHistoryProvider implements HistoryProvider {
   }
 
   async listChangedFiles(
-    _fromRev: string,
-    _toRev: string,
+    fromRev: string,
+    toRev: string,
   ): Promise<TreeFileEntry[]> {
+    const from = validateRevisionToken(fromRev);
+    const to = validateRevisionToken(toRev);
+    if (
+      (from !== WORKING_REV && from !== EMPTY_REV) ||
+      (to !== WORKING_REV && to !== EMPTY_REV)
+    ) {
+      throw new InvalidRevisionError(
+        `Invalid revision for non-git workspace: ${from !== WORKING_REV && from !== EMPTY_REV ? from : to}`,
+      );
+    }
+    if (from === to) return [];
+    if (from === EMPTY_REV && to === WORKING_REV) {
+      const ws = await this.listWorkspaceFiles();
+      return ws.map((e) => ({ path: e.path, status: "added" as const }));
+    }
+    if (from === WORKING_REV && to === EMPTY_REV) {
+      const ws = await this.listWorkspaceFiles();
+      return ws.map((e) => ({ path: e.path, status: "deleted" as const }));
+    }
     return [];
+  }
+
+  async readFileStatusAtRevision(
+    relPath: string,
+    revId: string,
+  ): Promise<FileReadResult> {
+    const safe = await resolveSafePath(this.workspaceRoot, relPath);
+    const rev = validateRevisionToken(revId);
+    if (rev === EMPTY_REV) {
+      return { kind: "missing" };
+    }
+    if (rev !== WORKING_REV) {
+      throw new InvalidRevisionError(
+        `Invalid revision for non-git workspace: ${revId}`,
+      );
+    }
+    return readWorkingFileStatus(safe.absPath);
   }
 
   async readFileAtRevision(
     relPath: string,
     revId: string,
   ): Promise<string | null> {
-    if (revId !== WORKING_REV) return null;
-    const safe = await resolveSafePath(this.workspaceRoot, relPath);
-    try {
-      const buf = await fs.readFile(safe.absPath);
-      if (isProbablyBinaryBuffer(buf)) return null;
-      return buf.toString("utf8");
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "EISDIR") return null;
-      throw err;
-    }
+    const result = await this.readFileStatusAtRevision(relPath, revId);
+    return result.kind === "text" ? result.content : null;
   }
 }
 

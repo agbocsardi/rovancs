@@ -283,7 +283,7 @@ async function resolveWorkspaceRoot(
       firstReal = path.join(parentReal, path.basename(firstResolved));
     }
 
-    // If the file is outside cwd (and outside cwd's git root), infer workspace from the file
+    // If the file/dir is outside cwd (and outside cwd's git root), infer workspace from it
     const baseScope = cwdGitTop ?? cwdReal;
     if (!isWithinDir(baseScope, firstReal)) {
       const fileGitTop = await detectGitTopLevel(firstResolved);
@@ -301,6 +301,30 @@ async function resolveWorkspaceRoot(
 
   if (cwdGitTop) return cwdGitTop;
   return cwdReal;
+}
+
+async function filterTargetFiles(
+  workspaceRoot: string,
+  resolvedFiles: string[],
+): Promise<string[]> {
+  if (resolvedFiles.length === 0) return [];
+  const rootReal = await fs.realpath(workspaceRoot);
+  const kept: string[] = [];
+  for (const filePath of resolvedFiles) {
+    let realTarget: string;
+    try {
+      realTarget = await fs.realpath(filePath);
+    } catch {
+      kept.push(filePath);
+      continue;
+    }
+    if (realTarget === rootReal) {
+      // Passing the workspace root directory itself (e.g. `rovancs .` or `rovancs /tmp/otherDir`)
+      continue;
+    }
+    kept.push(filePath);
+  }
+  return kept;
 }
 
 async function main(): Promise<void> {
@@ -331,11 +355,12 @@ async function main(): Promise<void> {
   const baseCwd = parsed.cwd ? path.resolve(parsed.cwd) : process.cwd();
   const resolvedFiles = parsed.files.map((f) => path.resolve(baseCwd, f));
   const workspaceRoot = await resolveWorkspaceRoot(parsed.cwd, resolvedFiles);
+  const filteredFiles = await filterTargetFiles(workspaceRoot, resolvedFiles);
 
   const running = await startSessionServer({
     workspaceRoot,
     mode,
-    files: resolvedFiles.length > 0 ? resolvedFiles : undefined,
+    files: filteredFiles.length > 0 ? filteredFiles : undefined,
     fromRev: parsed.fromRev,
     toRev: parsed.toRev,
     port: parsed.port,

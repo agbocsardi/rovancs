@@ -6,16 +6,25 @@ import { z } from "zod";
 import { detectGitTopLevel } from "./history.js";
 import { runSession } from "./server.js";
 
-async function inferWorkspaceRoot(
+function resolveInputFiles(
   explicitWorkspace: string | undefined,
   files: string[] | undefined,
+): string[] | undefined {
+  if (!files || files.length === 0) return undefined;
+  const baseDir = explicitWorkspace ? path.resolve(explicitWorkspace) : process.cwd();
+  return files.map((f) => path.resolve(baseDir, f));
+}
+
+async function inferWorkspaceRoot(
+  explicitWorkspace: string | undefined,
+  resolvedFiles: string[] | undefined,
 ): Promise<string> {
   if (explicitWorkspace) {
     return fs.realpath(path.resolve(explicitWorkspace));
   }
 
-  if (files && files.length > 0) {
-    const first = path.resolve(files[0]!);
+  if (resolvedFiles && resolvedFiles.length > 0) {
+    const first = resolvedFiles[0]!;
     const gitTop = await detectGitTopLevel(first);
     if (gitTop) return gitTop;
     try {
@@ -60,11 +69,12 @@ export async function startMcpServer(): Promise<void> {
     },
     async ({ files, workspace, openBrowser }) => {
       try {
-        const workspaceRoot = await inferWorkspaceRoot(workspace, files);
+        const resolvedFiles = resolveInputFiles(workspace, files);
+        const workspaceRoot = await inferWorkspaceRoot(workspace, resolvedFiles);
         const result = await runSession({
           workspaceRoot,
           mode: "edit",
-          files,
+          files: resolvedFiles,
           openBrowser: openBrowser ?? true,
           onListening: (url) => {
             console.error(`[rovancs] edit session listening at ${url}`);
@@ -129,11 +139,12 @@ export async function startMcpServer(): Promise<void> {
     },
     async ({ workspace, fromRev, toRev, files, openBrowser }) => {
       try {
-        const workspaceRoot = await inferWorkspaceRoot(workspace, files);
+        const resolvedFiles = resolveInputFiles(workspace, files);
+        const workspaceRoot = await inferWorkspaceRoot(workspace, resolvedFiles);
         const result = await runSession({
           workspaceRoot,
           mode: "review",
-          files,
+          files: resolvedFiles,
           fromRev,
           toRev,
           openBrowser: openBrowser ?? true,

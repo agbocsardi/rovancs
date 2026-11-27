@@ -18,12 +18,14 @@ import type {
 } from "../shared/types.js";
 import {
   EMPTY_REV,
+  InvalidRevisionError,
   STAGED_REV,
   UnsafePathError,
   WORKING_REV,
   createHistoryProvider,
   normalizeRelPath,
   resolveSafePath,
+  type FileReadResult,
   type HistoryProvider,
 } from "./history.js";
 import { buildSessionResult } from "./report.js";
@@ -208,14 +210,73 @@ async function readJsonBody(
   return JSON.parse(raw) as unknown;
 }
 
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  port: number,
+): boolean {
+  if (!hostHeader) return false;
+  const normalized = hostHeader.trim().toLowerCase();
+  return (
+    normalized === `127.0.0.1:${port}` ||
+    normalized === `localhost:${port}` ||
+    normalized === `[::1]:${port}`
+  );
+}
+
+function isAllowedOriginHeader(
+  originHeader: string | undefined,
+  port: number,
+): boolean {
+  if (!originHeader) return true;
+  try {
+    const parsed = new URL(originHeader);
+    if (parsed.protocol !== "http:") return false;
+    const expectedPort = String(port);
+    if (parsed.port !== expectedPort) return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return (
+      hostname === "127.0.0.1" ||
+      hostname === "localhost" ||
+      hostname === "[::1]" ||
+      hostname === "::1"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function verifySessionToken(
+  providedHeader: string | string[] | undefined,
+  expectedSessionId: string,
+): boolean {
+  if (typeof providedHeader !== "string" || providedHeader.length === 0) {
+    return false;
+  }
+  const providedBuf = Buffer.from(providedHeader, "utf8");
+  const expectedBuf = Buffer.from(expectedSessionId, "utf8");
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function isJsonContentType(contentType: string | undefined): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "application/json";
+}
+
 async function normalizeRequestedFiles(
   workspaceRoot: string,
   files: string[] | undefined,
-): Promise<string[]> {
-  if (!files || files.length === 0) return [];
+): Promise<{ targetFiles: string[]; focusDirPrefixes: string[] }> {
+  if (!files || files.length === 0) {
+    return { targetFiles: [], focusDirPrefixes: [] };
+  }
   const rootReal = await fs.realpath(workspaceRoot);
   const out: string[] = [];
   const seen = new Set<string>();
+  const focusDirPrefixes: string[] = [];
 
   for (const raw of files) {
     if (!raw) continue;
@@ -233,13 +294,42 @@ async function normalizeRequestedFiles(
       relCandidate = normalizeRelPath(raw);
     }
 
+    // Passing workspace root itself (e.g. `.` or `/tmp/otherDir`) targets the workspace, not a file
+    if (!relCandidate) {
+      continue;
+    }
+
     const safe = await resolveSafePath(rootReal, relCandidate);
+    try {
+      const stat = await fs.stat(safe.absPath);
+      if (stat.isDirectory()) {
+        focusDirPrefixes.push(`${safe.relPath}/`);
+        continue;
+      }
+    } catch {
+      // Missing file (new file to create/edit) — keep as target file
+    }
+
     if (!seen.has(safe.relPath)) {
       seen.add(safe.relPath);
       out.push(safe.relPath);
     }
   }
-  return out;
+  return { targetFiles: out, focusDirPrefixes };
+}
+
+async function canonicalizeRev(
+  history: HistoryProvider,
+  rev: string,
+): Promise<string> {
+  if (rev === WORKING_REV || rev === STAGED_REV || rev === EMPTY_REV) {
+    return rev;
+  }
+  const resolved = await history.resolveRevisionId(rev);
+  if (!resolved) {
+    throw new InvalidRevisionError(`Unknown revision: ${rev}`);
+  }
+  return resolved;
 }
 
 async function determineDefaultRevisions(
@@ -248,32 +338,43 @@ async function determineDefaultRevisions(
   requestedFrom?: string,
   requestedTo?: string,
 ): Promise<{ defaultFromRev: string; defaultToRev: string }> {
-  const defaultToRev = requestedTo || WORKING_REV;
-
   if (!history.isGitRepo) {
-    return { defaultFromRev: WORKING_REV, defaultToRev: WORKING_REV };
+    const defaultFromRev = requestedFrom
+      ? await canonicalizeRev(history, requestedFrom)
+      : WORKING_REV;
+    const defaultToRev = requestedTo
+      ? await canonicalizeRev(history, requestedTo)
+      : WORKING_REV;
+    return { defaultFromRev, defaultToRev };
   }
 
+  const defaultToRev = requestedTo
+    ? await canonicalizeRev(history, requestedTo)
+    : WORKING_REV;
+
   if (requestedFrom) {
-    return { defaultFromRev: requestedFrom, defaultToRev };
+    const defaultFromRev = await canonicalizeRev(history, requestedFrom);
+    return { defaultFromRev, defaultToRev };
   }
 
   const hasCommits = await history.hasCommits();
   if (!hasCommits) {
-    return { defaultFromRev: WORKING_REV, defaultToRev };
+    return { defaultFromRev: EMPTY_REV, defaultToRev };
   }
 
+  const headSha = (await history.resolveRevisionId("HEAD")) ?? "HEAD";
+
   if (mode === "edit") {
-    return { defaultFromRev: "HEAD", defaultToRev };
+    return { defaultFromRev: headSha, defaultToRev };
   }
 
   // Review mode defaults:
   // - If working tree has changes -> HEAD..working
-  // - If clean and >= 2 commits -> HEAD~1..HEAD (or working, which matches HEAD)
+  // - If clean and >= 2 commits -> HEAD~1..working
   // - If clean and 1 commit -> EMPTY..working
   const hasWorking = await history.hasWorkingChanges();
   if (hasWorking) {
-    return { defaultFromRev: "HEAD", defaultToRev };
+    return { defaultFromRev: headSha, defaultToRev };
   }
 
   const revisions = await history.listRevisions(5);
@@ -291,7 +392,7 @@ async function determineDefaultRevisions(
     };
   }
 
-  return { defaultFromRev: "HEAD", defaultToRev };
+  return { defaultFromRev: headSha, defaultToRev };
 }
 
 function inferDiffStatus(
@@ -392,13 +493,49 @@ export async function startSessionServer(
   const history = await createHistoryProvider(workspaceRoot);
   const webDir = await resolveExistingWebDir();
   const sessionId = crypto.randomUUID();
-  const targetFiles = await normalizeRequestedFiles(workspaceRoot, options.files);
+  const { targetFiles, focusDirPrefixes } = await normalizeRequestedFiles(
+    workspaceRoot,
+    options.files,
+  );
 
   // Maps repo-relative path -> initial baseline content recorded on first read
   const baselines = new Map<string, string>();
-  // Tracks files written mid-session via POST /api/save so Finish still reports the full session diff
+  // Tracks whether a path existed on disk before the session first modified it
+  const existedBeforeSession = new Map<string, boolean>();
+  // Tracks files written mid-session via POST /api/save so Finish reports them or Cancel reverts them
   const savedOnDiskPaths = new Set<string>();
   let settled = false;
+  let boundPort = 0;
+
+  // Serialize /api/save and /api/finish mutations so concurrent requests never interleave
+  let mutationChain: Promise<void> = Promise.resolve();
+  const withMutationLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = mutationChain;
+    let release!: () => void;
+    mutationChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  const recordBaselineFromRead = (
+    relPath: string,
+    diskResult: FileReadResult,
+  ): void => {
+    if (baselines.has(relPath)) return;
+    if (diskResult.kind === "text") {
+      baselines.set(relPath, diskResult.content);
+      existedBeforeSession.set(relPath, true);
+    } else if (diskResult.kind === "missing") {
+      baselines.set(relPath, "");
+      existedBeforeSession.set(relPath, false);
+    }
+  };
 
   const validateAndNormalizeEdits = async (
     rawEdits: FinishPayload["edits"],
@@ -438,6 +575,30 @@ export async function startSessionServer(
           throw statErr;
         }
       }
+
+      // Never allow overwriting a binary or non-UTF-8 file with text
+      const diskStatus = await history.readFileStatusAtRevision(
+        safe.relPath,
+        WORKING_REV,
+      );
+      if (diskStatus.kind === "binary") {
+        sendError(
+          res,
+          415,
+          `Binary or non-UTF-8 file cannot be overwritten as plain text: ${safe.relPath}`,
+        );
+        return null;
+      }
+      if (diskStatus.kind === "directory") {
+        sendError(
+          res,
+          400,
+          `Cannot write file because target is a directory: ${safe.relPath}`,
+        );
+        return null;
+      }
+
+      recordBaselineFromRead(safe.relPath, diskStatus);
       dedupedEdits.set(safe.relPath, {
         edit: { path: safe.relPath, content: edit.content },
         safe,
@@ -448,13 +609,6 @@ export async function startSessionServer(
     const editSafes = new Map<string, { relPath: string; absPath: string }>();
 
     for (const { edit, safe } of dedupedEdits.values()) {
-      if (!baselines.has(safe.relPath)) {
-        const disk = await history.readFileAtRevision(
-          safe.relPath,
-          WORKING_REV,
-        );
-        baselines.set(safe.relPath, disk ?? "");
-      }
       normalizedEdits.push(edit);
       editSafes.set(safe.relPath, safe);
     }
@@ -477,9 +631,34 @@ export async function startSessionServer(
       const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
       const pathname = reqUrl.pathname;
 
+      // Validate Host on all requests to mitigate DNS rebinding
+      if (!isAllowedHostHeader(req.headers.host, boundPort)) {
+        sendError(res, 403, "Forbidden Host header");
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/health") {
         sendJson(res, 200, { ok: true });
         return;
+      }
+
+      if (pathname.startsWith("/api/")) {
+        if (!isAllowedOriginHeader(req.headers.origin, boundPort)) {
+          sendError(res, 403, "Forbidden Origin header");
+          return;
+        }
+        if (!verifySessionToken(req.headers["x-rovancs-session"], sessionId)) {
+          sendError(res, 403, "Missing or invalid X-Rovancs-Session header");
+          return;
+        }
+        if (method === "POST" && !isJsonContentType(req.headers["content-type"])) {
+          sendError(
+            res,
+            415,
+            "POST requests to /api/* require Content-Type: application/json",
+          );
+          return;
+        }
       }
 
       if (method === "GET" && pathname === "/api/session") {
@@ -507,11 +686,21 @@ export async function startSessionServer(
           mergedFiles.sort((a, b) => a.path.localeCompare(b.path));
         }
 
+        const firstInFocusDir =
+          focusDirPrefixes.length > 0
+            ? mergedFiles.find((f) =>
+                focusDirPrefixes.some((prefix) => f.path.startsWith(prefix)),
+              )
+            : undefined;
         const firstModified = mergedFiles.find(
           (f) => f.status !== "unchanged",
         );
         const initialFile =
-          targetFiles[0] ?? firstModified?.path ?? mergedFiles[0]?.path ?? null;
+          targetFiles[0] ??
+          firstInFocusDir?.path ??
+          firstModified?.path ??
+          mergedFiles[0]?.path ??
+          null;
 
         const payload: SessionInitPayload = {
           sessionId,
@@ -539,16 +728,31 @@ export async function startSessionServer(
           return;
         }
         const safe = await resolveSafePath(workspaceRoot, rawPath);
-        const diskContent = await history.readFileAtRevision(
+        const diskStatus = await history.readFileStatusAtRevision(
           safe.relPath,
           WORKING_REV,
         );
-        const existsOnDisk = diskContent !== null;
-        const currentContent = diskContent ?? "";
 
-        if (!baselines.has(safe.relPath)) {
-          baselines.set(safe.relPath, currentContent);
+        if (diskStatus.kind === "directory") {
+          sendError(
+            res,
+            400,
+            `Cannot open a directory as a text file: ${safe.relPath}`,
+          );
+          return;
         }
+        if (diskStatus.kind === "binary") {
+          sendError(
+            res,
+            415,
+            `Binary or non-UTF-8 file cannot be edited as plain text: ${safe.relPath}`,
+          );
+          return;
+        }
+
+        const existsOnDisk = diskStatus.kind === "text";
+        const currentContent = diskStatus.kind === "text" ? diskStatus.content : "";
+        recordBaselineFromRead(safe.relPath, diskStatus);
         const baseContent = baselines.get(safe.relPath) ?? currentContent;
 
         const doc: DocumentState = {
@@ -584,40 +788,50 @@ export async function startSessionServer(
         const fromRev = reqUrl.searchParams.get("from") || "HEAD";
         const toRev = reqUrl.searchParams.get("to") || WORKING_REV;
 
-        const [oldContent, newContent, changed] = await Promise.all([
-          history.readFileAtRevision(safe.relPath, fromRev),
-          history.readFileAtRevision(safe.relPath, toRev),
-          history.listChangedFiles(fromRev, toRev),
+        const changed = await history.listChangedFiles(fromRev, toRev);
+        const listed = changed.find((c) => c.path === safe.relPath);
+        const oldReadPath = listed?.oldPath ?? safe.relPath;
+
+        const [oldResult, newResult] = await Promise.all([
+          history.readFileStatusAtRevision(oldReadPath, fromRev),
+          history.readFileStatusAtRevision(safe.relPath, toRev),
         ]);
 
-        // Seed working-tree baseline when viewing working revision so switching to Edit
-        // or finishing preserves the initial working-tree content.
-        if (!baselines.has(safe.relPath)) {
+        const isBinary =
+          oldResult.kind === "binary" || newResult.kind === "binary";
+        const oldContent =
+          !isBinary && oldResult.kind === "text" ? oldResult.content : null;
+        const newContent =
+          !isBinary && newResult.kind === "text" ? newResult.content : null;
+
+        // Seed working-tree baseline when viewing a non-binary working revision
+        if (!isBinary && !baselines.has(safe.relPath)) {
           if (toRev === WORKING_REV) {
-            baselines.set(safe.relPath, newContent ?? "");
-          } else if (fromRev === WORKING_REV) {
-            baselines.set(safe.relPath, oldContent ?? "");
+            recordBaselineFromRead(safe.relPath, newResult);
+          } else if (fromRev === WORKING_REV && oldReadPath === safe.relPath) {
+            recordBaselineFromRead(safe.relPath, oldResult);
           }
         }
 
-        const listed = changed.find((c) => c.path === safe.relPath);
         const status = inferDiffStatus(oldContent, newContent, listed?.status);
 
         const payload: DiffFileResponse = {
           path: safe.relPath,
+          ...(listed?.oldPath ? { oldPath: listed.oldPath } : {}),
           fromRev,
           toRev,
           oldContent,
           newContent,
           status,
+          ...(isBinary ? { isBinary: true } : {}),
         };
         sendJson(res, 200, payload);
         return;
       }
 
       if (method === "POST" && pathname === "/api/save") {
-        if (settled) {
-          sendError(res, 409, "Session has already finished");
+        if (options.noWrite) {
+          sendError(res, 403, "Saving to disk is disabled (--no-write)");
           return;
         }
 
@@ -632,11 +846,19 @@ export async function startSessionServer(
           return;
         }
 
-        const validated = await validateAndNormalizeEdits(parsed.data.edits, res);
-        if (!validated) return;
+        await withMutationLock(async () => {
+          if (settled) {
+            sendError(res, 409, "Session has already finished");
+            return;
+          }
 
-        const savedPaths: string[] = [];
-        if (!options.noWrite) {
+          const validated = await validateAndNormalizeEdits(
+            parsed.data.edits,
+            res,
+          );
+          if (!validated) return;
+
+          const savedPaths: string[] = [];
           for (const edit of validated.normalizedEdits) {
             const safe = validated.editSafes.get(edit.path)!;
             const currentDisk = await history.readFileAtRevision(
@@ -649,18 +871,13 @@ export async function startSessionServer(
             savedOnDiskPaths.add(edit.path);
             savedPaths.push(edit.path);
           }
-        }
 
-        sendJson(res, 200, { ok: true, result: { savedPaths } });
+          sendJson(res, 200, { ok: true, result: { savedPaths } });
+        });
         return;
       }
 
       if (method === "POST" && pathname === "/api/finish") {
-        if (settled) {
-          sendError(res, 409, "Session has already finished");
-          return;
-        }
-
         const rawBody = await readJsonBody(req);
         const parsed = FinishPayloadSchema.safeParse(rawBody);
         if (!parsed.success) {
@@ -672,69 +889,130 @@ export async function startSessionServer(
           return;
         }
 
-        const validated = await validateAndNormalizeEdits(parsed.data.edits, res);
-        if (!validated) return;
+        await withMutationLock(async () => {
+          if (settled) {
+            sendError(res, 409, "Session has already finished");
+            return;
+          }
 
-        const { normalizedEdits, editSafes } = validated;
+          const validated = await validateAndNormalizeEdits(
+            parsed.data.edits,
+            res,
+          );
+          if (!validated) return;
 
-        const normalizedComments: FinishPayload["comments"] = [];
-        for (const comment of parsed.data.comments) {
-          const safe = await resolveSafePath(workspaceRoot, comment.filePath);
-          normalizedComments.push({
-            ...comment,
-            filePath: safe.relPath,
-          });
-        }
+          const { normalizedEdits, editSafes } = validated;
 
-        const normalizedPayload: FinishPayload = {
-          action: parsed.data.action,
-          generalNote: parsed.data.generalNote,
-          edits: normalizedEdits,
-          comments: normalizedComments,
-        };
+          const normalizedComments: FinishPayload["comments"] = [];
+          for (const comment of parsed.data.comments) {
+            const safe = await resolveSafePath(workspaceRoot, comment.filePath);
+            normalizedComments.push({
+              ...comment,
+              filePath: safe.relPath,
+            });
+          }
 
-        const shouldWrite =
-          (normalizedPayload.action === "finish" ||
-            normalizedPayload.action === "save_only") &&
-          !options.noWrite;
+          const action = parsed.data.action;
+          const shouldWrite =
+            (action === "finish" || action === "save_only") && !options.noWrite;
 
-        const writtenPaths = new Set<string>(
-          normalizedPayload.action === "cancel" ? [] : savedOnDiskPaths,
-        );
-        if (shouldWrite) {
-          for (const edit of normalizedPayload.edits) {
-            const baseline = baselines.get(edit.path) ?? "";
-            const safe = editSafes.get(edit.path)!;
-            const currentDisk = await history.readFileAtRevision(
-              safe.relPath,
-              WORKING_REV,
-            );
-            if (currentDisk !== edit.content) {
-              await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
-              await fs.writeFile(safe.absPath, edit.content, "utf8");
-              writtenPaths.add(edit.path);
-            } else if (edit.content !== baseline) {
-              writtenPaths.add(edit.path);
+          // On finish/save_only, recover any files saved mid-session via /api/save
+          // that weren't resent (e.g. after a browser tab reload).
+          if (action === "finish" || action === "save_only") {
+            for (const savedPath of savedOnDiskPaths) {
+              if (editSafes.has(savedPath)) continue;
+              const safe = await resolveSafePath(workspaceRoot, savedPath);
+              const diskResult = await history.readFileStatusAtRevision(
+                safe.relPath,
+                WORKING_REV,
+              );
+              if (diskResult.kind === "text") {
+                normalizedEdits.push({
+                  path: safe.relPath,
+                  content: diskResult.content,
+                });
+                editSafes.set(safe.relPath, safe);
+              }
             }
           }
-        }
 
-        const result = buildSessionResult({
-          workspaceRoot,
-          baselines,
-          payload: normalizedPayload,
-          writtenPaths,
-        });
+          const writtenPaths = new Set<string>();
 
-        settled = true;
-        sendJson(res, 200, { ok: true, result });
+          if (action === "cancel") {
+            // Revert any files written mid-session via /api/save so Cancel leaves disk untouched
+            if (!options.noWrite && savedOnDiskPaths.size > 0) {
+              for (const savedPath of savedOnDiskPaths) {
+                const safe = await resolveSafePath(workspaceRoot, savedPath);
+                const existed = existedBeforeSession.get(safe.relPath);
+                if (existed === false) {
+                  await fs.unlink(safe.absPath).catch((err) => {
+                    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                      throw err;
+                    }
+                  });
+                } else {
+                  const baseline = baselines.get(safe.relPath) ?? "";
+                  await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
+                  await fs.writeFile(safe.absPath, baseline, "utf8");
+                }
+              }
+              savedOnDiskPaths.clear();
+            }
+          } else if (shouldWrite) {
+            for (const edit of normalizedEdits) {
+              const baseline = baselines.get(edit.path) ?? "";
+              const safe = editSafes.get(edit.path)!;
+              const currentDisk = await history.readFileAtRevision(
+                safe.relPath,
+                WORKING_REV,
+              );
+              if (currentDisk !== edit.content) {
+                if (
+                  edit.content === baseline &&
+                  existedBeforeSession.get(edit.path) === false
+                ) {
+                  await fs.unlink(safe.absPath).catch((err) => {
+                    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                      throw err;
+                    }
+                  });
+                } else {
+                  await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
+                  await fs.writeFile(safe.absPath, edit.content, "utf8");
+                  if (edit.content !== baseline) {
+                    writtenPaths.add(edit.path);
+                  }
+                }
+              } else if (edit.content !== baseline) {
+                writtenPaths.add(edit.path);
+              }
+            }
+          }
 
-        // Give the browser a moment to receive and render the response cleanly
-        setTimeout(() => {
-          void closeServer().then(() => {
-            resolveResult(result);
+          const normalizedPayload: FinishPayload = {
+            action,
+            generalNote: parsed.data.generalNote,
+            edits: normalizedEdits,
+            comments: normalizedComments,
+          };
+
+          const result = buildSessionResult({
+            workspaceRoot,
+            baselines,
+            payload: normalizedPayload,
+            writtenPaths,
           });
-        }, 300);
+
+          settled = true;
+          sendJson(res, 200, { ok: true, result });
+
+          // Give the browser a moment to receive and render the response cleanly
+          setTimeout(() => {
+            void closeServer().then(() => {
+              resolveResult(result);
+            });
+          }, 300);
+        });
         return;
       }
 
@@ -752,6 +1030,10 @@ export async function startSessionServer(
     } catch (err) {
       if (err instanceof UnsafePathError) {
         sendError(res, 403, err.message);
+        return;
+      }
+      if (err instanceof InvalidRevisionError) {
+        sendError(res, 400, err.message);
         return;
       }
       if (err instanceof PayloadTooLargeError) {
@@ -786,6 +1068,7 @@ export async function startSessionServer(
     await closeServer();
     throw new Error("Failed to bind HTTP server on 127.0.0.1");
   }
+  boundPort = addr.port;
 
   const url = `http://127.0.0.1:${addr.port}/?session=${sessionId}`;
   options.onListening?.(url);
