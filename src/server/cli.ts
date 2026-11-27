@@ -9,7 +9,14 @@ import { startMcpServer } from "./mcp.js";
 import { startSessionServer } from "./server.js";
 
 interface ParsedCli {
-  command: "edit" | "review" | "mcp" | "install-skill" | "help" | "version";
+  command:
+    | "edit"
+    | "review"
+    | "mcp"
+    | "install-skill"
+    | "setup"
+    | "help"
+    | "version";
   files: string[];
   cwd?: string;
   fromRev?: string;
@@ -17,6 +24,9 @@ interface ParsedCli {
   port?: number;
   dest?: string;
   project: boolean;
+  pi: boolean;
+  claude: boolean;
+  cursor: boolean;
   openBrowser: boolean;
   json: boolean;
   noWrite: boolean;
@@ -28,8 +38,9 @@ Usage:
   rovancs [files...]                Open files in edit mode
   rovancs edit [files...]           Open files in edit mode
   rovancs review [files...]         Open diff review mode
+  rovancs setup [options]           Install skill + configure MCP for detected agents
   rovancs mcp                       Start the MCP stdio server
-  rovancs install-skill [options]   Install the bundled agent skill
+  rovancs install-skill [options]   Install the bundled agent skill only
 
 Options:
   --cwd <dir>         Workspace root directory (inferred automatically if omitted)
@@ -43,9 +54,12 @@ Options:
   -h, --help          Show this help message
   -v, --version       Show version
 
-Install-skill options:
-  --dest <dir>        Parent directory to install into (<dir>/rovancs)
-  --project           Install into <cwd>/.agents/skills/rovancs instead of ~/.agents/skills/rovancs
+Setup & install-skill options:
+  --pi                Configure Pi MCP (~/.pi/agent/mcp.json)
+  --claude            Configure Claude Code MCP (~/.claude.json)
+  --cursor            Configure Cursor MCP (~/.cursor/mcp.json)
+  --dest <dir>        Parent directory for skill install (<dir>/rovancs)
+  --project           Install skill into <cwd>/.agents/skills/rovancs
 `;
 
 async function readPackageVersion(): Promise<string> {
@@ -77,6 +91,9 @@ function parseArgs(argv: string[]): ParsedCli {
   let port: number | undefined;
   let dest: string | undefined;
   let project = false;
+  let pi = false;
+  let claude = false;
+  let cursor = false;
   let openBrowser = true;
   let json = false;
   let noWrite = false;
@@ -96,6 +113,9 @@ function parseArgs(argv: string[]): ParsedCli {
         command: "help",
         files: [],
         project: false,
+        pi: false,
+        claude: false,
+        cursor: false,
         openBrowser: false,
         json: false,
         noWrite: false,
@@ -106,6 +126,9 @@ function parseArgs(argv: string[]): ParsedCli {
         command: "version",
         files: [],
         project: false,
+        pi: false,
+        claude: false,
+        cursor: false,
         openBrowser: false,
         json: false,
         noWrite: false,
@@ -184,6 +207,18 @@ function parseArgs(argv: string[]): ParsedCli {
       project = true;
       continue;
     }
+    if (arg === "--pi") {
+      pi = true;
+      continue;
+    }
+    if (arg === "--claude") {
+      claude = true;
+      continue;
+    }
+    if (arg === "--cursor") {
+      cursor = true;
+      continue;
+    }
 
     if (arg === "--no-open") {
       openBrowser = false;
@@ -205,7 +240,11 @@ function parseArgs(argv: string[]): ParsedCli {
     if (
       !commandSet &&
       files.length === 0 &&
-      (arg === "edit" || arg === "review" || arg === "mcp" || arg === "install-skill")
+      (arg === "edit" ||
+        arg === "review" ||
+        arg === "mcp" ||
+        arg === "install-skill" ||
+        arg === "setup")
     ) {
       command = arg;
       commandSet = true;
@@ -225,6 +264,9 @@ function parseArgs(argv: string[]): ParsedCli {
     port,
     dest,
     project,
+    pi,
+    claude,
+    cursor,
     openBrowser,
     json,
     noWrite,
@@ -251,9 +293,130 @@ async function runInstallSkill(parsed: ParsedCli): Promise<void> {
     targetDir = path.join(os.homedir(), ".agents", "skills", "rovancs");
   }
 
+  const existingStat = await fs.lstat(targetDir).catch(() => null);
+  if (existingStat?.isSymbolicLink()) {
+    const existingReal = await fs.realpath(targetDir).catch(() => null);
+    const sourceReal = await fs.realpath(sourceDir).catch(() => sourceDir);
+    if (existingReal === sourceReal) {
+      process.stdout.write(`Skill already linked at ${targetDir}\n`);
+      return;
+    }
+    await fs.unlink(targetDir);
+  }
+
   await fs.mkdir(path.dirname(targetDir), { recursive: true });
   await fs.cp(sourceDir, targetDir, { recursive: true, force: true });
   process.stdout.write(`Installed rovancs skill to ${targetDir}\n`);
+}
+
+async function isBinaryOnPath(binName: string): Promise<boolean> {
+  const pathEnv = process.env.PATH ?? "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, binName);
+    try {
+      await fs.access(candidate);
+      return true;
+    } catch {
+      // continue
+    }
+  }
+  return false;
+}
+
+async function upsertMcpServerInJsonFile(
+  configPath: string,
+  entry: Record<string, unknown>,
+): Promise<void> {
+  let root: Record<string, unknown> = {};
+  try {
+    const raw = await fs.readFile(configPath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Expected JSON object in ${configPath}`);
+    }
+    root = parsed as Record<string, unknown>;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") throw err;
+  }
+
+  const existingServers = root.mcpServers;
+  const mcpServers: Record<string, unknown> =
+    existingServers && typeof existingServers === "object" && !Array.isArray(existingServers)
+      ? { ...(existingServers as Record<string, unknown>) }
+      : {};
+
+  mcpServers.rovancs = entry;
+  root.mcpServers = mcpServers;
+
+  await fs.mkdir(path.dirname(configPath), { recursive: true });
+  await fs.writeFile(configPath, `${JSON.stringify(root, null, 2)}\n`, "utf8");
+}
+
+async function dirOrFileExists(target: string): Promise<boolean> {
+  try {
+    await fs.access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function runSetup(parsed: ParsedCli): Promise<void> {
+  await runInstallSkill(parsed);
+
+  const onPath = await isBinaryOnPath("rovancs");
+  const baseCommand = onPath
+    ? { command: "rovancs", args: ["mcp"] }
+    : { command: "npx", args: ["-y", "rovancs", "mcp"] };
+
+  const home = os.homedir();
+  const explicit = parsed.pi || parsed.claude || parsed.cursor;
+
+  const wantPi =
+    parsed.pi || (!explicit && (await dirOrFileExists(path.join(home, ".pi", "agent"))));
+  const wantClaude =
+    parsed.claude ||
+    (!explicit &&
+      ((await dirOrFileExists(path.join(home, ".claude.json"))) ||
+        (await dirOrFileExists(path.join(home, ".claude")))));
+  const wantCursor =
+    parsed.cursor || (!explicit && (await dirOrFileExists(path.join(home, ".cursor"))));
+
+  const configured: string[] = [];
+
+  if (wantPi) {
+    const piConfig = path.join(home, ".pi", "agent", "mcp.json");
+    await upsertMcpServerInJsonFile(piConfig, {
+      ...baseCommand,
+      exposure: "direct",
+      timeout: 86400,
+      description:
+        "Open plain-text files or git diffs in a local browser workspace for human editing and text-anchored comments",
+    });
+    configured.push(`Pi (${piConfig})`);
+  }
+
+  if (wantClaude) {
+    const claudeConfig = path.join(home, ".claude.json");
+    await upsertMcpServerInJsonFile(claudeConfig, baseCommand);
+    configured.push(`Claude Code (${claudeConfig})`);
+  }
+
+  if (wantCursor) {
+    const cursorConfig = path.join(home, ".cursor", "mcp.json");
+    await upsertMcpServerInJsonFile(cursorConfig, baseCommand);
+    configured.push(`Cursor (${cursorConfig})`);
+  }
+
+  if (configured.length > 0) {
+    process.stdout.write(`Configured rovancs MCP server for: ${configured.join(", ")}\n`);
+  } else {
+    process.stdout.write(
+      "No global Pi / Claude Code / Cursor config directory detected; pass --pi, --claude, or --cursor to create one explicitly.\n",
+    );
+  }
 }
 
 function isWithinDir(parentReal: string, childReal: string): boolean {
@@ -348,6 +511,11 @@ async function main(): Promise<void> {
 
   if (parsed.command === "install-skill") {
     await runInstallSkill(parsed);
+    return;
+  }
+
+  if (parsed.command === "setup") {
+    await runSetup(parsed);
     return;
   }
 

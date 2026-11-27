@@ -11,13 +11,13 @@
 
 Open one or more plain-text files in a soft-wrapped editor to read, make direct edits in place, and attach exact character-span comments that stay anchored as surrounding paragraphs change.
 
-![Edit & Annotate workflow in rovancs](docs/screenshots/edit-annotate.png)
+![Edit & Annotate workflow in rovancs](https://raw.githubusercontent.com/agbocsardi/rovancs/main/docs/screenshots/edit-annotate.png)
 
 ### 2. Review Changes (`rovancs review`)
 
 Inspect split or unified diffs across git commits, staged changes, or the working tree (including live unsaved drafts from Edit mode), anchor comments to additions or deletions, and jump straight into editing the current file when needed.
 
-![Review Changes workflow in rovancs](docs/screenshots/review-changes.png)
+![Review Changes workflow in rovancs](https://raw.githubusercontent.com/agbocsardi/rovancs/main/docs/screenshots/review-changes.png)
 
 ### What Your Agent Receives Back
 
@@ -59,12 +59,13 @@ You can also press **`⌘S`** (**Save**) to write drafts to disk mid-session whi
 Requires Node.js >= 20.
 
 ```bash
-git clone https://github.com/agbocsardi/rovancs.git
-cd rovancs
-npm install
-npm run build
-npm link
+npm install -g rovancs
+rovancs setup
 ```
+
+`rovancs setup` installs the `~/.agents/skills/rovancs` Agent Skill and registers the `rovancs` MCP server for any detected coding agents on your machine (Pi, Claude Code, Cursor; or pass `--pi`, `--claude`, `--cursor` explicitly).
+
+*(Zero-install alternative: prefix any command with `npx -y`, e.g. `npx -y rovancs setup` or `npx -y rovancs edit paper.tex`.)*
 
 Open files for editing and annotation:
 
@@ -81,13 +82,13 @@ rovancs review --from HEAD~3
 rovancs review --from main --to HEAD paper.tex
 ```
 
-*(Without `npm link`, substitute `node /path/to/rovancs/dist/server/cli.js` for `rovancs`.)*
+## Manual Agent Integration (MCP + Skill)
 
-## Agent Integration (MCP + Skill)
+If you prefer configuring MCP or the skill separately instead of running `rovancs setup`:
 
 ### 1. MCP Server (`rovancs mcp`)
 
-`rovancs` includes a stdio MCP server exposing `rovancs_open` and `rovancs_review` (with progress heartbeats and automatic server cleanup on cancellation).
+`rovancs` includes a stdio MCP server exposing `rovancs_open` and `rovancs_review` (with progress heartbeats and automatic server cleanup on cancellation). Substitute `"command": "npx", "args": ["-y", "rovancs", "mcp"]` if `rovancs` is not installed globally.
 
 **Pi (`~/.pi/agent/mcp.json`):**
 
@@ -128,8 +129,8 @@ rovancs install-skill
 
 # Or via the skills CLI from GitHub
 npx skills add agbocsardi/rovancs --skill rovancs
-
-# Or symlink from a local checkout
-mkdir -p ~/.agents/skills
-ln -s /path/to/rovancs/skills/rovancs ~/.agents/skills/rovancs
 ```
+
+## License
+
+MIT

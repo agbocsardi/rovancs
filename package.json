@@ -2,6 +2,29 @@
   "name": "rovancs",
   "version": "0.1.0",
   "description": "Lightweight browser workspace for collaborating with coding agents on plain-text files and commit history",
+  "license": "MIT",
+  "author": "A.G. Bocsardi <bocsardi.gergely@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/agbocsardi/rovancs.git"
+  },
+  "homepage": "https://github.com/agbocsardi/rovancs#readme",
+  "bugs": {
+    "url": "https://github.com/agbocsardi/rovancs/issues"
+  },
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "mcp",
+    "agent-skills",
+    "code-review",
+    "diff",
+    "latex",
+    "markdown",
+    "quarto",
+    "annotations",
+    "codemirror"
+  ],
   "type": "module",
   "bin": {
     "rovancs": "dist/server/cli.js"
@@ -9,17 +32,24 @@
   "files": [
     "dist",
     "skills",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "build": "npm run build:web && npm run build:server",
+    "build": "npm run build:web && npm run build:server && node -e \"require('node:fs').chmodSync('dist/server/cli.js', 0o755)\"",
     "build:web": "vite build",
     "build:server": "tsc -p tsconfig.server.json",
     "typecheck": "tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.web.json",
+    "prepublishOnly": "npm run typecheck && npm run build",
     "dev:web": "vite",
     "start": "node dist/server/cli.js"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "diff": "^8.0.2",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
     "@codemirror/commands": "^6.8.1",
     "@codemirror/lang-markdown": "^6.3.2",
     "@codemirror/language": "^6.11.0",
@@ -30,19 +60,14 @@
     "@fontsource-variable/newsreader": "^5.3.0",
     "@fontsource/courier-prime": "^5.3.0",
     "@fontsource/libertinus-mono": "^5.3.0",
-    "@modelcontextprotocol/sdk": "^1.32.2",
     "@pierre/diffs": "^1.7.2",
     "@pierre/trees": "^1.0.0",
-    "diff": "^8.0.2",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "zod": "^3.25.0"
-  },
-  "devDependencies": {
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
   },
