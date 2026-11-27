@@ -12,6 +12,11 @@ export interface CommentsPanelProps {
   onJumpToComment: (comment: CommentItem) => void;
   onUpdateComment: (commentId: string, nextBody: string) => void;
   onDeleteComment: (commentId: string) => void;
+  autoClose: boolean;
+  onToggleAutoClose: (next: boolean) => void;
+  collapsed: boolean;
+  onCollapse: () => void;
+  width: number;
 }
 
 export function CommentsPanel({
@@ -24,6 +29,11 @@ export function CommentsPanel({
   onJumpToComment,
   onUpdateComment,
   onDeleteComment,
+  autoClose,
+  onToggleAutoClose,
+  collapsed,
+  onCollapse,
+  width,
 }: CommentsPanelProps) {
   const [filterScope, setFilterScope] = useState<"all" | "current">("all");
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -59,28 +69,55 @@ export function CommentsPanel({
     setEditingDraft("");
   };
 
+  if (collapsed) {
+    return null;
+  }
+
   return (
-    <aside className="tx-sidebar tx-sidebar-right" aria-label="Comments and session summary">
+    <aside
+      className="tx-sidebar tx-sidebar-right"
+      style={{ width }}
+      aria-label="Comments and session summary"
+    >
       <div className="tx-sidebar-header">
         <div className="tx-sidebar-title-group">
           <span className="tx-sidebar-title">Annotations</span>
           <span className="tx-pill-count">{comments.length}</span>
         </div>
-        <div className="tx-segmented tx-segmented-sm" role="group" aria-label="Filter comments">
+        <div className="tx-sidebar-actions">
+          <div className="tx-segmented tx-segmented-sm" role="group" aria-label="Filter comments">
+            <button
+              type="button"
+              className={`tx-seg-btn ${filterScope === "all" ? "is-active" : ""}`}
+              onClick={() => setFilterScope("all")}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              className={`tx-seg-btn ${filterScope === "current" ? "is-active" : ""}`}
+              onClick={() => setFilterScope("current")}
+              disabled={!selectedFile}
+            >
+              File ({currentFileCount})
+            </button>
+          </div>
           <button
             type="button"
-            className={`tx-seg-btn ${filterScope === "all" ? "is-active" : ""}`}
-            onClick={() => setFilterScope("all")}
+            className="tx-icon-btn"
+            onClick={onCollapse}
+            title="Collapse annotations panel"
+            aria-label="Collapse annotations panel"
           >
-            All
-          </button>
-          <button
-            type="button"
-            className={`tx-seg-btn ${filterScope === "current" ? "is-active" : ""}`}
-            onClick={() => setFilterScope("current")}
-            disabled={!selectedFile}
-          >
-            File ({currentFileCount})
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M6 3.5L10.5 8L6 12.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
       </div>
@@ -226,6 +263,14 @@ export function CommentsPanel({
             comment{comments.length === 1 ? "" : "s"}
           </span>
         </div>
+        <label className="tx-autoclose-toggle">
+          <input
+            type="checkbox"
+            checked={autoClose}
+            onChange={(e) => onToggleAutoClose(e.target.checked)}
+          />
+          <span>Auto-close tab on finish / cancel</span>
+        </label>
       </div>
     </aside>
   );

@@ -37,6 +37,60 @@ function getInitialTheme(): "dark" | "light" {
   return "dark";
 }
 
+type CodeFontId = "sans-mono" | "libertinus-mono" | "courier-prime";
+
+const CODE_FONT_OPTIONS: ReadonlyArray<{ id: CodeFontId; label: string }> = [
+  { id: "sans-mono", label: "Sans Mono" },
+  { id: "libertinus-mono", label: "Libertinus Mono" },
+  { id: "courier-prime", label: "Courier Prime" },
+];
+
+function getInitialCodeFont(): CodeFontId {
+  try {
+    const saved = localStorage.getItem("texnotator.codeFont");
+    if (saved === "sans-mono" || saved === "libertinus-mono" || saved === "courier-prime") {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "sans-mono";
+}
+
+function getInitialAutoClose(): boolean {
+  try {
+    const saved = localStorage.getItem("texnotator.autoClose");
+    if (saved === "false") return false;
+    if (saved === "true") return true;
+  } catch {
+    // ignore storage errors
+  }
+  return true;
+}
+
+const LEFT_DEFAULT_WIDTH = 250;
+const LEFT_MIN_WIDTH = 180;
+const LEFT_MAX_WIDTH = 520;
+const RIGHT_DEFAULT_WIDTH = 320;
+const RIGHT_MIN_WIDTH = 240;
+const RIGHT_MAX_WIDTH = 600;
+const CENTER_MIN_WIDTH = 320;
+
+function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw != null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        return Math.max(min, Math.min(max, Math.round(parsed)));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
 function makeCommentId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -46,11 +100,24 @@ function makeCommentId(): string {
 
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(getInitialTheme);
+  const [codeFont, setCodeFont] = useState<CodeFontId>(getInitialCodeFont);
+  const [autoClose, setAutoClose] = useState<boolean>(getInitialAutoClose);
+  const [autoCloseBlocked, setAutoCloseBlocked] = useState(false);
+
   const [session, setSession] = useState<SessionInitPayload | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
 
   const [mode, setMode] = useState<SessionMode>("edit");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [leftWidth, setLeftWidth] = useState<number>(() =>
+    readStoredWidth("texnotator.leftWidth", LEFT_DEFAULT_WIDTH, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH),
+  );
+  const [rightWidth, setRightWidth] = useState<number>(() =>
+    readStoredWidth("texnotator.rightWidth", RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH),
+  );
+  const [draggingSide, setDraggingSide] = useState<"left" | "right" | null>(null);
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
 
   // Loaded files & in-memory drafts
   const [baseContents, setBaseContents] = useState<Map<string, string>>(() => new Map());
@@ -84,6 +151,11 @@ export function App() {
   const draftContentsRef = useRef(draftContents);
   draftContentsRef.current = draftContents;
   const fileLoadSeqRef = useRef(0);
+  const sessionCompletedRef = useRef(false);
+  const leftWidthRef = useRef(leftWidth);
+  leftWidthRef.current = leftWidth;
+  const rightWidthRef = useRef(rightWidth);
+  rightWidthRef.current = rightWidth;
 
   // Apply theme attribute to root html element
   useEffect(() => {
@@ -94,6 +166,170 @@ export function App() {
       // ignore
     }
   }, [theme]);
+
+  // Apply code font attribute to root html element
+  useEffect(() => {
+    document.documentElement.setAttribute("data-code-font", codeFont);
+    try {
+      localStorage.setItem("texnotator.codeFont", codeFont);
+    } catch {
+      // ignore
+    }
+  }, [codeFont]);
+
+  // Persist auto-close preference
+  useEffect(() => {
+    try {
+      localStorage.setItem("texnotator.autoClose", String(autoClose));
+    } catch {
+      // ignore
+    }
+  }, [autoClose]);
+
+  // Clamp sidebar widths against viewport width so center pane never collapses
+  const clampSidebarWidth = useCallback(
+    (side: "left" | "right", candidate: number): number => {
+      const containerWidth = workspaceRef.current?.clientWidth ?? window.innerWidth;
+      if (side === "left") {
+        const otherWidth = rightCollapsed ? 0 : rightWidthRef.current;
+        const maxAllowed = Math.max(
+          LEFT_MIN_WIDTH,
+          Math.min(LEFT_MAX_WIDTH, containerWidth - otherWidth - CENTER_MIN_WIDTH),
+        );
+        return Math.round(Math.max(LEFT_MIN_WIDTH, Math.min(maxAllowed, candidate)));
+      }
+      const otherWidth = sidebarCollapsed ? 0 : leftWidthRef.current;
+      const maxAllowed = Math.max(
+        RIGHT_MIN_WIDTH,
+        Math.min(RIGHT_MAX_WIDTH, containerWidth - otherWidth - CENTER_MIN_WIDTH),
+      );
+      return Math.round(Math.max(RIGHT_MIN_WIDTH, Math.min(maxAllowed, candidate)));
+    },
+    [sidebarCollapsed, rightCollapsed],
+  );
+
+  // Re-clamp widths on window resize, initial mount, or sidebar visibility change
+  useEffect(() => {
+    const syncToViewport = () => {
+      const containerWidth = workspaceRef.current?.clientWidth ?? window.innerWidth;
+      const curLeft = sidebarCollapsed ? 0 : leftWidthRef.current;
+      const curRight = rightCollapsed ? 0 : rightWidthRef.current;
+      let nextLeft = leftWidthRef.current;
+      let nextRight = rightWidthRef.current;
+
+      if (!sidebarCollapsed && !rightCollapsed) {
+        const overflow = curLeft + curRight + CENTER_MIN_WIDTH - containerWidth;
+        if (overflow > 0) {
+          const rightShrink = Math.min(overflow, Math.max(0, nextRight - RIGHT_MIN_WIDTH));
+          nextRight -= rightShrink;
+          const remaining = overflow - rightShrink;
+          if (remaining > 0) {
+            nextLeft = Math.max(LEFT_MIN_WIDTH, nextLeft - remaining);
+          }
+        }
+      } else if (!sidebarCollapsed) {
+        nextLeft = clampSidebarWidth("left", nextLeft);
+      } else if (!rightCollapsed) {
+        nextRight = clampSidebarWidth("right", nextRight);
+      }
+
+      if (nextLeft !== leftWidthRef.current) setLeftWidth(Math.round(nextLeft));
+      if (nextRight !== rightWidthRef.current) setRightWidth(Math.round(nextRight));
+    };
+
+    syncToViewport();
+    window.addEventListener("resize", syncToViewport);
+    return () => window.removeEventListener("resize", syncToViewport);
+  }, [clampSidebarWidth, sidebarCollapsed, rightCollapsed]);
+
+  const startResize = useCallback(
+    (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+
+      const startX = e.clientX;
+      const startWidth = side === "left" ? leftWidthRef.current : rightWidthRef.current;
+      const handleEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      try {
+        handleEl.setPointerCapture(pointerId);
+      } catch {
+        // ignore if pointer capture is unavailable
+      }
+
+      setDraggingSide(side);
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+
+      let latestWidth = startWidth;
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const delta = moveEvent.clientX - startX;
+        const candidate = side === "left" ? startWidth + delta : startWidth - delta;
+        const clamped = clampSidebarWidth(side, candidate);
+        latestWidth = clamped;
+        if (side === "left") {
+          setLeftWidth(clamped);
+        } else {
+          setRightWidth(clamped);
+        }
+      };
+
+      const finishDrag = () => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", finishDrag);
+        window.removeEventListener("pointercancel", finishDrag);
+        try {
+          if (handleEl.hasPointerCapture(pointerId)) {
+            handleEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // ignore
+        }
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setDraggingSide(null);
+        try {
+          localStorage.setItem(
+            side === "left" ? "texnotator.leftWidth" : "texnotator.rightWidth",
+            String(latestWidth),
+          );
+        } catch {
+          // ignore
+        }
+      };
+
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", finishDrag);
+      window.addEventListener("pointercancel", finishDrag);
+    },
+    [clampSidebarWidth],
+  );
+
+  const resetSidebarWidth = useCallback(
+    (side: "left" | "right") => {
+      const target =
+        side === "left"
+          ? clampSidebarWidth("left", LEFT_DEFAULT_WIDTH)
+          : clampSidebarWidth("right", RIGHT_DEFAULT_WIDTH);
+      if (side === "left") {
+        setLeftWidth(target);
+      } else {
+        setRightWidth(target);
+      }
+      try {
+        localStorage.setItem(
+          side === "left" ? "texnotator.leftWidth" : "texnotator.rightWidth",
+          String(target),
+        );
+      } catch {
+        // ignore
+      }
+    },
+    [clampSidebarWidth],
+  );
 
   // Initial session load
   useEffect(() => {
@@ -259,7 +495,7 @@ export function App() {
   useEffect(() => {
     if (sessionResult) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!hasUnsavedWork) return;
+      if (sessionCompletedRef.current || !hasUnsavedWork) return;
       e.preventDefault();
       e.returnValue = "";
     };
@@ -443,14 +679,26 @@ export function App() {
           comments: finalComments,
         });
 
+        sessionCompletedRef.current = true;
         setSessionResult(response.result);
+
+        if (autoClose) {
+          window.setTimeout(() => {
+            window.close();
+            window.setTimeout(() => {
+              if (!window.closed) {
+                setAutoCloseBlocked(true);
+              }
+            }, 200);
+          }, 80);
+        }
       } catch (err: unknown) {
         setSubmitError(err instanceof Error ? err.message : String(err));
       } finally {
         setSubmitting(false);
       }
     },
-    [submitting, sessionResult, comments, generalNote],
+    [submitting, sessionResult, comments, generalNote, autoClose],
   );
 
   // Global Cmd+Enter to finish when focus is not inside a textarea/input/editor composer
@@ -579,6 +827,24 @@ export function App() {
               {submitError}
             </span>
           )}
+          <div className="tx-font-picker" title="Editor & diff monospace typeface">
+            <label className="tx-sr-only" htmlFor="tx-code-font-select">
+              Code typeface
+            </label>
+            <select
+              id="tx-code-font-select"
+              className="tx-select tx-font-select"
+              value={codeFont}
+              onChange={(e) => setCodeFont(e.target.value as CodeFontId)}
+              aria-label="Code typeface"
+            >
+              {CODE_FONT_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
           <button
             type="button"
             className="tx-icon-btn tx-theme-btn"
@@ -609,6 +875,18 @@ export function App() {
             )}
           </button>
 
+          {rightCollapsed && (
+            <button
+              type="button"
+              className="tx-chip-btn"
+              onClick={() => setRightCollapsed(false)}
+              title="Expand annotations panel"
+              aria-label="Expand annotations panel"
+            >
+              Notes{comments.length > 0 ? ` (${comments.length})` : ""}
+            </button>
+          )}
+
           <button
             type="button"
             className="tx-btn tx-btn-ghost"
@@ -629,7 +907,7 @@ export function App() {
         </div>
       </header>
 
-      <div className="tx-workspace">
+      <div className="tx-workspace" ref={workspaceRef}>
         <FileTreePanel
           mode={mode}
           workspaceName={session.workspaceName}
@@ -643,7 +921,20 @@ export function App() {
           theme={theme}
           collapsed={sidebarCollapsed}
           onCollapse={() => setSidebarCollapsed(true)}
+          width={leftWidth}
         />
+
+        {!sidebarCollapsed && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize files panel"
+            className={`tx-resizer tx-resizer-left ${draggingSide === "left" ? "is-dragging" : ""}`}
+            onPointerDown={(e) => startResize("left", e)}
+            onDoubleClick={() => resetSidebarWidth("left")}
+            title="Drag to resize · Double-click to reset"
+          />
+        )}
 
         <main className="tx-center">
           {mode === "edit" ? (
@@ -704,6 +995,18 @@ export function App() {
           )}
         </main>
 
+        {!rightCollapsed && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize annotations panel"
+            className={`tx-resizer tx-resizer-right ${draggingSide === "right" ? "is-dragging" : ""}`}
+            onPointerDown={(e) => startResize("right", e)}
+            onDoubleClick={() => resetSidebarWidth("right")}
+            title="Drag to resize · Double-click to reset"
+          />
+        )}
+
         <CommentsPanel
           comments={comments}
           selectedFile={selectedFile}
@@ -714,10 +1017,17 @@ export function App() {
           onJumpToComment={handleJumpToComment}
           onUpdateComment={handleUpdateComment}
           onDeleteComment={handleDeleteComment}
+          autoClose={autoClose}
+          onToggleAutoClose={setAutoClose}
+          collapsed={rightCollapsed}
+          onCollapse={() => setRightCollapsed(true)}
+          width={rightWidth}
         />
       </div>
 
-      {sessionResult && <FinishSummary result={sessionResult} />}
+      {sessionResult && (
+        <FinishSummary result={sessionResult} autoCloseBlocked={autoCloseBlocked} />
+      )}
     </div>
   );
 }

@@ -25,6 +25,7 @@ export interface FileTreePanelProps {
   theme: "dark" | "light";
   collapsed: boolean;
   onCollapse: () => void;
+  width: number;
 }
 
 function toPierreGitStatus(status: FileChangeStatus): GitStatus | null {
@@ -73,6 +74,7 @@ export function FileTreePanel({
   theme,
   collapsed,
   onCollapse,
+  width,
 }: FileTreePanelProps) {
   const [searchText, setSearchText] = useState("");
 
@@ -229,8 +231,8 @@ export function FileTreePanel({
       "--trees-selected-fg-override": "var(--tx-fg-strong)",
       "--trees-bg-muted-override": "var(--tx-hover)",
       "--trees-border-color-override": "var(--tx-border)",
-      "--trees-font-family-override": "var(--tx-font-sans)",
-      "--trees-font-size-override": "12.5px",
+      "--trees-font-family-override": "var(--tx-font-ui)",
+      "--trees-font-size-override": "13.5px",
       "--trees-padding-inline-override": "8px",
       "--trees-row-height": "28px",
     } as React.CSSProperties;
@@ -241,7 +243,11 @@ export function FileTreePanel({
   }
 
   return (
-    <aside className="tx-sidebar tx-sidebar-left" aria-label="Workspace files">
+    <aside
+      className="tx-sidebar tx-sidebar-left"
+      style={{ width }}
+      aria-label="Workspace files"
+    >
       <div className="tx-sidebar-header">
         <div className="tx-sidebar-title-group">
           <span className="tx-sidebar-title">
