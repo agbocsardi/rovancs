@@ -45,21 +45,50 @@ export function clampSpan(text: string, from: number, to: number): { from: numbe
   return { from: clampedFrom, to: clampedTo };
 }
 
+export function sliceStartSafe(str: string, maxChars: number): string {
+  if (maxChars <= 0 || str.length === 0) return "";
+  if (str.length <= maxChars) return str;
+  let end = maxChars;
+  const lastCode = str.charCodeAt(end - 1);
+  // Avoid cutting right after a high surrogate (0xD800..0xDBFF)
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
+export function sliceEndSafe(str: string, maxChars: number): string {
+  if (maxChars <= 0 || str.length === 0) return "";
+  if (str.length <= maxChars) return str;
+  let start = str.length - maxChars;
+  const firstCode = str.charCodeAt(start);
+  // Avoid cutting right before a low surrogate (0xDC00..0xDFFF)
+  if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+    start += 1;
+  }
+  return str.slice(start);
+}
+
 function trimContextBlock(lines: string[], maxChars = 160): string | undefined {
   const joined = lines.join("\n").trim();
   if (!joined) return undefined;
   if (joined.length <= maxChars) return joined;
-  return joined.slice(joined.length - maxChars);
+  return sliceEndSafe(joined, maxChars);
 }
 
 function trimContextAfter(lines: string[], maxChars = 160): string | undefined {
   const joined = lines.join("\n").trim();
   if (!joined) return undefined;
   if (joined.length <= maxChars) return joined;
-  return joined.slice(0, maxChars);
+  return sliceStartSafe(joined, maxChars);
 }
 
-export function buildSpanAnchor(text: string, rawFrom: number, rawTo: number): CommentAnchor {
+export function buildSpanAnchor(
+  text: string,
+  rawFrom: number,
+  rawTo: number,
+  fallbackQuote?: string,
+): CommentAnchor {
   const { from, to } = clampSpan(text, rawFrom, rawTo);
   const lineStarts = computeLineStarts(text);
   const startLine = offsetToLine(lineStarts, from);
@@ -71,7 +100,9 @@ export function buildSpanAnchor(text: string, rawFrom: number, rawTo: number): C
   const quote =
     rawQuote.length > 0
       ? rawQuote
-      : lines[Math.min(lines.length - 1, Math.max(0, startLine - 1))] ?? "";
+      : fallbackQuote && fallbackQuote.length > 0
+        ? fallbackQuote
+        : lines[Math.min(lines.length - 1, Math.max(0, startLine - 1))] ?? "";
 
   const beforeLines = lines.slice(Math.max(0, startLine - 3), startLine - 1);
   const afterLines = lines.slice(endLine, Math.min(lines.length, endLine + 2));
@@ -130,7 +161,12 @@ export function resolveFinalCommentAnchors(
     if (content == null || comment.anchor.from == null || comment.anchor.to == null) {
       return comment;
     }
-    const recomputed = buildSpanAnchor(content, comment.anchor.from, comment.anchor.to);
+    const recomputed = buildSpanAnchor(
+      content,
+      comment.anchor.from,
+      comment.anchor.to,
+      comment.anchor.quote,
+    );
     return {
       ...comment,
       anchor: {
@@ -174,6 +210,31 @@ export function relocateSpanInText(
     if (found) return found;
   }
   return clampSpan(text, preferredFrom, anchor.to ?? preferredFrom);
+}
+
+export function detectLineEnding(text: string): "\r\n" | "\n" {
+  let crlfCount = 0;
+  let bareLfCount = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13 /* \r */ && text.charCodeAt(i + 1) === 10 /* \n */) {
+      crlfCount++;
+      i++;
+    } else if (ch === 10 /* \n */) {
+      bareLfCount++;
+    }
+  }
+  return crlfCount > 0 && crlfCount >= bareLfCount ? "\r\n" : "\n";
+}
+
+export function normalizeLineEndings(text: string): string {
+  if (!text.includes("\r")) return text;
+  return text.replace(/\r\n|\r/g, "\n");
+}
+
+export function applyLineEnding(text: string, eol: "\r\n" | "\n"): string {
+  if (eol === "\n") return text;
+  return text.replace(/\n/g, "\r\n");
 }
 
 export function formatLineRange(anchor: CommentAnchor): string {

@@ -19,7 +19,14 @@ import {
   finishSession,
   saveDrafts,
 } from "./api.js";
-import { buildSpanAnchor, relocateSpanInText, resolveFinalCommentAnchors } from "./lib/anchors.js";
+import {
+  applyLineEnding,
+  buildSpanAnchor,
+  detectLineEnding,
+  normalizeLineEndings,
+  relocateSpanInText,
+  resolveFinalCommentAnchors,
+} from "./lib/anchors.js";
 import { FileTreePanel } from "./components/FileTreePanel.js";
 import { DocumentEditor } from "./components/DocumentEditor.js";
 import { DiffReview } from "./components/DiffReview.js";
@@ -124,18 +131,19 @@ export function App() {
   const activeResizeCleanupRef = useRef<(() => void) | null>(null);
   const autoCloseTimersRef = useRef<number[]>([]);
 
-  // Loaded files & in-memory drafts
+  // Loaded files & in-memory drafts (LF-normalized internally; original EOLs tracked in fileEolRef)
   const [baseContents, setBaseContents] = useState<Map<string, string>>(() => new Map());
   const [diskContents, setDiskContents] = useState<Map<string, string>>(() => new Map());
   const [draftContents, setDraftContents] = useState<Map<string, string>>(() => new Map());
   const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
-  const [fileError, setFileError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<{ path: string; message: string } | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
 
   // Review mode revision & diff state
   const [fromRev, setFromRev] = useState<string>("HEAD");
   const [toRev, setToRev] = useState<string>("working");
   const [reviewFiles, setReviewFiles] = useState<TreeFileEntry[]>([]);
+  const [reviewFilesLoading, setReviewFilesLoading] = useState(false);
   const [reviewShowAllFiles, setReviewShowAllFiles] = useState(false);
   const [diffData, setDiffData] = useState<DiffFileResponse | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
@@ -150,6 +158,8 @@ export function App() {
   // Submission / finish state
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
+  const [hasSavedToDisk, setHasSavedToDisk] = useState(false);
+  const [saveSeq, setSaveSeq] = useState(0);
   const [submittingAction, setSubmittingAction] = useState<SessionFinishAction | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [sessionResult, setSessionResult] = useState<SessionResult | null>(null);
@@ -163,6 +173,13 @@ export function App() {
   diskContentsRef.current = diskContents;
   const draftContentsRef = useRef(draftContents);
   draftContentsRef.current = draftContents;
+  const fileEolRef = useRef<Map<string, "\r\n" | "\n">>(new Map());
+  const inFlightFileLoadsRef = useRef<Map<string, Promise<DocumentState | null>>>(new Map());
+  const pendingJumpRef = useRef<{
+    filePath: string;
+    fromRev: string;
+    toRev: string;
+  } | null>(null);
   const fileLoadSeqRef = useRef(0);
   const sessionCompletedRef = useRef(false);
   const leftWidthRef = useRef(leftWidth);
@@ -393,8 +410,8 @@ export function App() {
     const seq = ++fileLoadSeqRef.current;
 
     if (baseContentsRef.current.has(filePath)) {
-      setFileError(null);
-      setLoadingFilePath(null);
+      setFileError((curr) => (curr?.path === filePath ? null : curr));
+      setLoadingFilePath((curr) => (curr === filePath ? null : curr));
       return {
         path: filePath,
         baseContent: baseContentsRef.current.get(filePath)!,
@@ -404,34 +421,64 @@ export function App() {
     }
 
     setLoadingFilePath(filePath);
-    setFileError(null);
+    setFileError((curr) => (curr?.path === filePath ? null : curr));
+
+    let loadPromise = inFlightFileLoadsRef.current.get(filePath);
+    if (!loadPromise) {
+      loadPromise = fetchFile(filePath)
+        .then((rawDoc) => {
+          const eol = detectLineEnding(rawDoc.currentContent || rawDoc.baseContent);
+          fileEolRef.current.set(filePath, eol);
+
+          const normalizedBase = normalizeLineEndings(rawDoc.baseContent);
+          const normalizedCurrent = normalizeLineEndings(rawDoc.currentContent);
+
+          setBaseContents((prev) => {
+            if (prev.has(filePath)) return prev;
+            const next = new Map(prev);
+            next.set(filePath, normalizedBase);
+            baseContentsRef.current = next;
+            return next;
+          });
+          setDiskContents((prev) => {
+            if (prev.has(filePath)) return prev;
+            const next = new Map(prev);
+            next.set(filePath, normalizedCurrent);
+            diskContentsRef.current = next;
+            return next;
+          });
+          setDraftContents((prev) => {
+            if (prev.has(filePath)) return prev;
+            const next = new Map(prev);
+            next.set(filePath, normalizedCurrent);
+            draftContentsRef.current = next;
+            return next;
+          });
+
+          return {
+            ...rawDoc,
+            baseContent: normalizedBase,
+            currentContent: normalizedCurrent,
+          };
+        })
+        .finally(() => {
+          inFlightFileLoadsRef.current.delete(filePath);
+        });
+      inFlightFileLoadsRef.current.set(filePath, loadPromise);
+    }
+
     try {
-      const doc = await fetchFile(filePath);
-      setBaseContents((prev) => {
-        if (prev.has(filePath)) return prev;
-        const next = new Map(prev);
-        next.set(filePath, doc.baseContent);
-        baseContentsRef.current = next;
-        return next;
-      });
-      setDiskContents((prev) => {
-        if (prev.has(filePath)) return prev;
-        const next = new Map(prev);
-        next.set(filePath, doc.currentContent);
-        diskContentsRef.current = next;
-        return next;
-      });
-      setDraftContents((prev) => {
-        if (prev.has(filePath)) return prev;
-        const next = new Map(prev);
-        next.set(filePath, doc.currentContent);
-        draftContentsRef.current = next;
-        return next;
-      });
+      const doc = await loadPromise;
+      if (fileLoadSeqRef.current === seq) {
+        setFileError((curr) => (curr?.path === filePath ? null : curr));
+      }
       return doc;
     } catch (err: unknown) {
       if (fileLoadSeqRef.current === seq) {
-        setFileError(err instanceof Error ? err.message : String(err));
+        setFileError({
+          path: filePath,
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
       return null;
     } finally {
@@ -447,43 +494,127 @@ export function App() {
     }
   }, [mode, selectedFile, ensureFileLoaded]);
 
-  // Fetch changed files when revision range changes (or when entering review mode)
+  const dirtyFiles = useMemo(() => {
+    const set = new Set<string>();
+    for (const [path, draft] of draftContents.entries()) {
+      const base = baseContents.get(path);
+      if (base !== undefined && draft !== base) {
+        set.add(path);
+      }
+    }
+    return set;
+  }, [draftContents, baseContents]);
+
+  const dirtyFilesRef = useRef(dirtyFiles);
+  dirtyFilesRef.current = dirtyFiles;
+
+  // Fetch changed files when revision range changes, when entering review mode, or after saving to disk
+  const [reviewFetchSeq, setReviewFetchSeq] = useState(0);
+
+  const enterReviewMode = useCallback(() => {
+    setMode((prev) => {
+      if (prev !== "review") {
+        setReviewFetchSeq((s) => s + 1);
+      }
+      return "review";
+    });
+  }, []);
+
   useEffect(() => {
     if (!session || !session.isGitRepo) return;
     let cancelled = false;
+    setReviewFilesLoading(true);
     fetchRevisionDiffSummary(fromRev, toRev)
       .then((summary) => {
         if (cancelled) return;
         setReviewFiles(summary.files);
+        setReviewFilesLoading(false);
+
+        const pending = pendingJumpRef.current;
+        if (pending && pending.fromRev === fromRev && pending.toRev === toRev) {
+          pendingJumpRef.current = null;
+          const includesWorking = fromRev === "working" || toRev === "working";
+          const inSummary =
+            summary.files.some((f) => f.path === pending.filePath) ||
+            (includesWorking && dirtyFilesRef.current.has(pending.filePath));
+          if (!inSummary) {
+            setReviewShowAllFiles(true);
+          }
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        setReviewFilesLoading(false);
         setDiffError(err instanceof Error ? err.message : String(err));
+        const pending = pendingJumpRef.current;
+        if (pending && pending.fromRev === fromRev && pending.toRev === toRev) {
+          pendingJumpRef.current = null;
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [session, fromRev, toRev]);
+  }, [session, reviewFetchSeq, fromRev, toRev, saveSeq]);
+
+  // Merge in-memory dirty drafts into review file list whenever working tree is one of the endpoints
+  const effectiveReviewEntries = useMemo<TreeFileEntry[]>(() => {
+    const includesWorking = fromRev === "working" || toRev === "working";
+    if (!includesWorking || dirtyFiles.size === 0) {
+      return reviewFiles;
+    }
+    const existing = new Set(reviewFiles.map((f) => f.path));
+    const extras: TreeFileEntry[] = [];
+    for (const dirtyPath of dirtyFiles) {
+      if (!existing.has(dirtyPath)) {
+        extras.push({ path: dirtyPath, status: "modified", isDirty: true });
+      }
+    }
+    if (extras.length === 0) return reviewFiles;
+    return [...reviewFiles, ...extras].sort((a, b) => a.path.localeCompare(b.path));
+  }, [reviewFiles, dirtyFiles, fromRev, toRev]);
 
   // Ensure selected file in review mode makes sense when switching revisions
   useEffect(() => {
-    if (mode !== "review" || reviewShowAllFiles) return;
-    if (reviewFiles.length === 0) return;
-    if (!selectedFile || !reviewFiles.some((f) => f.path === selectedFile)) {
-      setSelectedFile(reviewFiles[0].path);
+    if (mode !== "review" || reviewShowAllFiles || reviewFilesLoading) return;
+    const pending = pendingJumpRef.current;
+    if (pending && pending.fromRev === fromRev && pending.toRev === toRev) {
+      return;
     }
-  }, [mode, reviewShowAllFiles, reviewFiles, selectedFile]);
+    if (effectiveReviewEntries.length === 0) return;
+    if (!selectedFile || !effectiveReviewEntries.some((f) => f.path === selectedFile)) {
+      setSelectedFile(effectiveReviewEntries[0].path);
+    }
+  }, [
+    mode,
+    reviewShowAllFiles,
+    reviewFilesLoading,
+    effectiveReviewEntries,
+    selectedFile,
+    fromRev,
+    toRev,
+  ]);
 
   const effectiveReviewFile = useMemo(() => {
     if (mode !== "review") return null;
+    const pending = pendingJumpRef.current;
+    if (
+      pending &&
+      pending.filePath === selectedFile &&
+      pending.fromRev === fromRev &&
+      pending.toRev === toRev
+    ) {
+      return selectedFile;
+    }
     if (!reviewShowAllFiles) {
-      if (reviewFiles.length === 0) return null;
-      if (!selectedFile || !reviewFiles.some((f) => f.path === selectedFile)) return null;
+      if (effectiveReviewEntries.length === 0) return null;
+      if (!selectedFile || !effectiveReviewEntries.some((f) => f.path === selectedFile)) return null;
     }
     return selectedFile;
-  }, [mode, reviewShowAllFiles, reviewFiles, selectedFile]);
+  }, [mode, reviewShowAllFiles, effectiveReviewEntries, selectedFile, fromRev, toRev]);
 
-  // Fetch file diff in Review mode
+  // Fetch file diff in Review mode (refreshes after mid-session save when comparing working tree)
+  const workingSaveSeq = fromRev === "working" || toRev === "working" ? saveSeq : 0;
+
   useEffect(() => {
     if (mode !== "review" || !effectiveReviewFile) {
       setDiffData(null);
@@ -497,7 +628,11 @@ export function App() {
     fetchFileDiff(effectiveReviewFile, fromRev, toRev)
       .then((res) => {
         if (cancelled) return;
-        setDiffData(res);
+        setDiffData({
+          ...res,
+          oldContent: res.oldContent !== null ? normalizeLineEndings(res.oldContent) : null,
+          newContent: res.newContent !== null ? normalizeLineEndings(res.newContent) : null,
+        });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -511,18 +646,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [mode, effectiveReviewFile, fromRev, toRev]);
-
-  const dirtyFiles = useMemo(() => {
-    const set = new Set<string>();
-    for (const [path, draft] of draftContents.entries()) {
-      const base = baseContents.get(path);
-      if (base !== undefined && draft !== base) {
-        set.add(path);
-      }
-    }
-    return set;
-  }, [draftContents, baseContents]);
+  }, [mode, effectiveReviewFile, fromRev, toRev, workingSaveSeq]);
 
   const unsavedDiskFiles = useMemo(() => {
     const set = new Set<string>();
@@ -580,7 +704,7 @@ export function App() {
           if (c.filePath !== filePath || c.anchor.kind !== "span") return c;
           const upd = byId.get(c.id);
           if (!upd) return c;
-          const recomputed = buildSpanAnchor(nextDoc, upd.from, upd.to);
+          const recomputed = buildSpanAnchor(nextDoc, upd.from, upd.to, c.anchor.quote);
           if (
             c.anchor.from === recomputed.from &&
             c.anchor.to === recomputed.to &&
@@ -623,7 +747,7 @@ export function App() {
       const next = prev.map((c) => {
         if (c.filePath !== filePath || c.anchor.kind !== "span") return c;
         const relocated = relocateSpanInText(base, c.anchor);
-        const recomputed = buildSpanAnchor(base, relocated.from, relocated.to);
+        const recomputed = buildSpanAnchor(base, relocated.from, relocated.to, c.anchor.quote);
         if (
           c.anchor.from === recomputed.from &&
           c.anchor.to === recomputed.to &&
@@ -672,45 +796,74 @@ export function App() {
     setActiveCommentId((curr) => (curr === commentId ? null : curr));
   }, []);
 
-  const reviewFilesRef = useRef(reviewFiles);
-  reviewFilesRef.current = reviewFiles;
+  const effectiveReviewEntriesRef = useRef(effectiveReviewEntries);
+  effectiveReviewEntriesRef.current = effectiveReviewEntries;
 
   const handleJumpToComment = useCallback(
     (comment: CommentItem) => {
       setActiveCommentId(comment.id);
       setSelectedFile(comment.filePath);
       if (comment.anchor.kind === "span") {
+        pendingJumpRef.current = null;
         setMode("edit");
         setJumpRequest((prev) => ({
           commentId: comment.id,
           nonce: (prev?.nonce ?? 0) + 1,
         }));
       } else {
-        setMode("review");
-        if (comment.anchor.fromRev && comment.anchor.toRev) {
-          setFromRev(comment.anchor.fromRev);
-          setToRev(comment.anchor.toRev);
-        }
-        if (!reviewFilesRef.current.some((f) => f.path === comment.filePath)) {
-          setReviewShowAllFiles(true);
+        const targetFromRev = comment.anchor.fromRev ?? fromRev;
+        const targetToRev = comment.anchor.toRev ?? toRev;
+        const willFetchSummary =
+          mode !== "review" || targetFromRev !== fromRev || targetToRev !== toRev;
+
+        if (willFetchSummary) {
+          pendingJumpRef.current = {
+            filePath: comment.filePath,
+            fromRev: targetFromRev,
+            toRev: targetToRev,
+          };
+          setReviewFilesLoading(true);
+          enterReviewMode();
+          if (comment.anchor.fromRev && comment.anchor.toRev) {
+            setFromRev(comment.anchor.fromRev);
+            setToRev(comment.anchor.toRev);
+          }
+        } else {
+          pendingJumpRef.current = null;
+          if (!effectiveReviewEntriesRef.current.some((f) => f.path === comment.filePath)) {
+            setReviewShowAllFiles(true);
+          }
         }
       }
     },
-    [],
+    [mode, fromRev, toRev, enterReviewMode],
   );
 
   const handleEditCurrentFromReview = useCallback((filePath: string) => {
+    pendingJumpRef.current = null;
     setSelectedFile(filePath);
     setMode("edit");
   }, []);
 
+  const toWireContent = useCallback((filePath: string, normalizedContent: string): string => {
+    const eol = fileEolRef.current.get(filePath) ?? "\n";
+    return applyLineEnding(normalizedContent, eol);
+  }, []);
+
   const handleSaveToDisk = useCallback(async () => {
     if (saving || submitting || sessionResult) return;
+    if (session?.noWrite) {
+      setSubmitError("Disk writes disabled (--no-write)");
+      return;
+    }
+
     const edits: FinishFileEdit[] = [];
+    const submittedNormalized = new Map<string, string>();
     for (const [filePath, draft] of draftContentsRef.current.entries()) {
       const disk = diskContentsRef.current.get(filePath) ?? baseContentsRef.current.get(filePath);
       if (disk !== undefined && draft !== disk) {
-        edits.push({ path: filePath, content: draft });
+        edits.push({ path: filePath, content: toWireContent(filePath, draft) });
+        submittedNormalized.set(filePath, draft);
       }
     }
     if (edits.length === 0) {
@@ -723,28 +876,55 @@ export function App() {
     setSaving(true);
     setSubmitError(null);
     try {
-      await saveDrafts({ edits });
+      const response = await saveDrafts({ edits });
+      const savedPaths = response.result.savedPaths;
+      if (savedPaths.length > 0) {
+        setHasSavedToDisk(true);
+        setSaveSeq((s) => s + 1);
+      }
       setDiskContents((prev) => {
         const next = new Map(prev);
-        for (const edit of edits) {
-          next.set(edit.path, edit.content);
+        let changed = false;
+        for (const savedPath of savedPaths) {
+          const content = submittedNormalized.get(savedPath);
+          if (content !== undefined && next.get(savedPath) !== content) {
+            next.set(savedPath, content);
+            changed = true;
+          }
         }
+        if (!changed) return prev;
         diskContentsRef.current = next;
         return next;
       });
-      setSavedToast(true);
-      if (savedToastTimerRef.current !== null) window.clearTimeout(savedToastTimerRef.current);
-      savedToastTimerRef.current = window.setTimeout(() => setSavedToast(false), 1800);
+      if (savedPaths.length > 0) {
+        setSavedToast(true);
+        if (savedToastTimerRef.current !== null) window.clearTimeout(savedToastTimerRef.current);
+        savedToastTimerRef.current = window.setTimeout(() => setSavedToast(false), 1800);
+      } else {
+        // Server reported 0 files written even though client saw edits (e.g. disk already matched or --no-write)
+        setSubmitError("No files were written to disk");
+      }
     } catch (err: unknown) {
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
-  }, [saving, submitting, sessionResult]);
+  }, [saving, submitting, sessionResult, session?.noWrite, toWireContent]);
 
   const handleFinish = useCallback(
     async (action: SessionFinishAction) => {
       if (submitting || saving || sessionResult) return;
+
+      if (action === "cancel" && hasSavedToDisk) {
+        const ok = window.confirm(
+          "Cancel session and revert changes saved during this session? (Use 'Save & Done' if you want to keep your saved edits on disk.)",
+        );
+        if (!ok) return;
+      }
+
+      if (action === "save_only" && session?.noWrite) {
+        return;
+      }
 
       if (action === "save_only" && (comments.length > 0 || generalNote.trim().length > 0)) {
         const countLabel =
@@ -765,8 +945,12 @@ export function App() {
         if (action === "finish" || action === "save_only") {
           for (const [filePath, draft] of draftContentsRef.current.entries()) {
             const base = baseContentsRef.current.get(filePath);
-            if (base !== undefined && draft !== base) {
-              edits.push({ path: filePath, content: draft });
+            const disk = diskContentsRef.current.get(filePath);
+            if (
+              (base !== undefined && draft !== base) ||
+              (disk !== undefined && draft !== disk)
+            ) {
+              edits.push({ path: filePath, content: toWireContent(filePath, draft) });
             }
           }
         }
@@ -806,7 +990,7 @@ export function App() {
         setSubmittingAction(null);
       }
     },
-    [submitting, saving, sessionResult, comments, generalNote, autoClose],
+    [submitting, saving, sessionResult, session?.noWrite, hasSavedToDisk, comments, generalNote, autoClose, toWireContent],
   );
 
   // Global Cmd+S to save drafts to disk, Cmd+Enter to Save & Send to Agent
@@ -841,8 +1025,8 @@ export function App() {
     if (mode === "edit" || reviewShowAllFiles) {
       return session.files;
     }
-    return reviewFiles;
-  }, [session, mode, reviewShowAllFiles, reviewFiles]);
+    return effectiveReviewEntries;
+  }, [session, mode, reviewShowAllFiles, effectiveReviewEntries]);
 
   const handleSelectCommentFromSurface = useCallback((commentId: string | null) => {
     setActiveCommentId(commentId);
@@ -882,6 +1066,8 @@ export function App() {
 
   const activeBase = selectedFile ? baseContents.get(selectedFile) : undefined;
   const activeDraft = selectedFile ? draftContents.get(selectedFile) : undefined;
+  const activeFileError =
+    selectedFile && fileError && fileError.path === selectedFile ? fileError.message : null;
 
   return (
     <div className="tx-shell">
@@ -928,7 +1114,7 @@ export function App() {
             className={`tx-mode-tab ${mode === "review" ? "is-active" : ""}`}
             disabled={!session.isGitRepo}
             onClick={() => {
-              if (session.isGitRepo) setMode("review");
+              if (session.isGitRepo) enterReviewMode();
             }}
             title={
               session.isGitRepo
@@ -937,8 +1123,10 @@ export function App() {
             }
           >
             Review
-            {session.isGitRepo && reviewFiles.length > 0 && (
-              <span className="tx-tab-badge tx-tab-badge-neutral">{reviewFiles.length}</span>
+            {session.isGitRepo && effectiveReviewEntries.length > 0 && (
+              <span className="tx-tab-badge tx-tab-badge-neutral">
+                {effectiveReviewEntries.length}
+              </span>
             )}
           </button>
         </nav>
@@ -1014,42 +1202,60 @@ export function App() {
             className="tx-btn tx-btn-ghost"
             disabled={submitting || saving}
             onClick={() => void handleFinish("cancel")}
-            title="Discard unsaved drafts and close session"
+            title={
+              hasSavedToDisk
+                ? "Cancel session and revert changes saved during this session"
+                : "Discard unsaved drafts and close session"
+            }
           >
             Cancel
           </button>
           <button
             type="button"
             className="tx-btn tx-btn-secondary"
-            disabled={submitting || saving}
+            disabled={submitting || saving || session.noWrite}
             onClick={() => void handleSaveToDisk()}
-            title="Write current edits to disk and keep editing (⌘S)"
+            title={
+              session.noWrite
+                ? "Disk writes disabled (--no-write)"
+                : "Write current edits to disk and keep editing (⌘S)"
+            }
           >
             {saving
               ? "Saving…"
               : savedToast && unsavedDiskFiles.size === 0
                 ? "Saved ✓"
-                : unsavedDiskFiles.size > 0
+                : !session.noWrite && unsavedDiskFiles.size > 0
                   ? `Save (${unsavedDiskFiles.size})`
                   : "Save"}
           </button>
-          <button
-            type="button"
-            className="tx-btn tx-btn-secondary"
-            disabled={submitting || saving}
-            onClick={() => void handleFinish("save_only")}
-            title="Save edits to disk and end the session without requesting another agent turn"
-          >
-            {submittingAction === "save_only" ? "Saving…" : "Save & Done"}
-          </button>
+          {!session.noWrite && (
+            <button
+              type="button"
+              className="tx-btn tx-btn-secondary"
+              disabled={submitting || saving}
+              onClick={() => void handleFinish("save_only")}
+              title="Save edits to disk and end the session without requesting another agent turn"
+            >
+              {submittingAction === "save_only" ? "Saving…" : "Save & Done"}
+            </button>
+          )}
           <button
             type="button"
             className="tx-btn tx-btn-primary"
             disabled={submitting || saving}
             onClick={() => void handleFinish("finish")}
-            title="Save edits to disk and send diffs + annotations to the agent (⌘↵)"
+            title={
+              session.noWrite
+                ? "Send diffs and annotations to the agent without writing files to disk (⌘↵)"
+                : "Save edits to disk and send diffs + annotations to the agent (⌘↵)"
+            }
           >
-            {submittingAction === "finish" ? "Sending…" : "Save & Send to Agent"}
+            {submittingAction === "finish"
+              ? "Sending…"
+              : session.noWrite
+                ? "Finish & Send to Agent"
+                : "Save & Send to Agent"}
           </button>
         </div>
       </header>
@@ -1091,10 +1297,17 @@ export function App() {
                   Choose any file from the left sidebar to edit prose, LaTeX, Markdown, or code.
                 </p>
               </div>
-            ) : fileError && activeDraft === undefined ? (
+            ) : activeFileError && activeDraft === undefined ? (
               <div className="tx-empty-state">
                 <p className="tx-empty-title">Could not open {selectedFile}</p>
-                <p className="tx-empty-sub">{fileError}</p>
+                <p className="tx-empty-sub">{activeFileError}</p>
+                <button
+                  type="button"
+                  className="tx-btn tx-btn-secondary"
+                  onClick={() => void ensureFileLoaded(selectedFile)}
+                >
+                  Retry
+                </button>
               </div>
             ) : activeDraft === undefined || activeBase === undefined || loadingFilePath === selectedFile ? (
               <div className="tx-empty-state">
@@ -1130,6 +1343,7 @@ export function App() {
               activeCommentId={activeCommentId}
               theme={theme}
               onChangeRevisions={(nextFrom, nextTo) => {
+                pendingJumpRef.current = null;
                 setFromRev(nextFrom);
                 setToRev(nextTo);
               }}
@@ -1174,6 +1388,8 @@ export function App() {
       {sessionResult && (
         <FinishSummary
           result={sessionResult}
+          noWrite={session.noWrite}
+          revertedSavedFiles={sessionResult.action === "cancel" && hasSavedToDisk}
           autoClosePending={autoClosePending}
           autoCloseBlocked={autoCloseBlocked}
           onCancelAutoClose={handleCancelAutoClose}

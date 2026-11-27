@@ -28,12 +28,20 @@ import { stex } from "@codemirror/legacy-modes/mode/stex";
 import { tags } from "@lezer/highlight";
 import { MultiFileDiff, type FileContents } from "@pierre/diffs/react";
 import type { CommentAnchor, CommentItem } from "../../shared/types.js";
-import { buildSpanAnchor, clampSpan, formatLineRange, relocateSpanInText } from "../lib/anchors.js";
+import {
+  buildSpanAnchor,
+  clampSpan,
+  findNearestQuoteSpan,
+  formatLineRange,
+  relocateSpanInText,
+  sliceStartSafe,
+} from "../lib/anchors.js";
 
 export interface AnchorSpan {
   id: string;
   from: number;
   to: number;
+  quote?: string;
 }
 
 export interface DocumentEditorProps {
@@ -105,13 +113,52 @@ const anchorsField = StateField.define<AnchorsFieldState>({
 
     if (tr.docChanged && spans.length > 0) {
       const docLen = tr.newDoc.length;
+      let docTextCache: string | null = null;
+      const getDocText = (): string => {
+        if (docTextCache === null) docTextCache = tr.newDoc.toString();
+        return docTextCache;
+      };
+      const insertedRanges: { fromB: number; toB: number }[] = [];
+      if (spans.some((s) => s.from === s.to && s.quote)) {
+        tr.changes.iterChanges((_fromA, _toA, fromB, toB) => {
+          if (toB > fromB) {
+            insertedRanges.push({ fromB, toB });
+          }
+        });
+      }
+
       spans = spans.map((span) => {
+        if (span.from === span.to && span.quote && insertedRanges.length > 0) {
+          const mappedStart = Math.max(0, Math.min(tr.changes.mapPos(span.from, -1), docLen));
+          const mappedEnd = Math.max(mappedStart, Math.min(tr.changes.mapPos(span.to, 1), docLen));
+          const docText = getDocText();
+
+          // First check if an inserted range overlapping the collapsed anchor position restores the quote
+          for (const range of insertedRanges) {
+            if (range.fromB <= mappedEnd && range.toB >= mappedStart) {
+              const windowStart = Math.max(0, range.fromB - span.quote.length);
+              const windowEnd = Math.min(docLen, range.toB + span.quote.length);
+              const slice = docText.slice(windowStart, windowEnd);
+              const found = findNearestQuoteSpan(slice, span.quote, Math.max(0, mappedStart - windowStart));
+              if (found) {
+                return {
+                  id: span.id,
+                  from: windowStart + found.from,
+                  to: windowStart + found.to,
+                  quote: span.quote,
+                };
+              }
+            }
+          }
+        }
+
         const nextFrom = Math.max(0, Math.min(tr.changes.mapPos(span.from, 1), docLen));
         const nextTo = Math.max(nextFrom, Math.min(tr.changes.mapPos(span.to, -1), docLen));
         return {
           id: span.id,
           from: nextFrom,
           to: nextTo,
+          quote: span.quote,
         };
       });
       changed = true;
@@ -398,6 +445,7 @@ export function DocumentEditor({
           id: c.id,
           from: clamped.from,
           to: clamped.to,
+          quote: c.anchor.quote,
         };
       });
 
@@ -518,6 +566,7 @@ export function DocumentEditor({
             id: c.id,
             from: relocated.from,
             to: relocated.to,
+            quote: c.anchor.quote,
           };
         });
 
@@ -550,6 +599,7 @@ export function DocumentEditor({
         id: c.id,
         from: clamped.from,
         to: clamped.to,
+        quote: c.anchor.quote,
       };
     });
     view.dispatch({
@@ -616,7 +666,10 @@ export function DocumentEditor({
     viewRef.current?.focus();
   }, [composerRange, composerBody, content, onAddComment, filePath]);
 
-  const lineCount = useMemo(() => (content.length === 0 ? 1 : content.split("\n").length), [content]);
+  const lineCount = useMemo(
+    () => (content.length === 0 ? 1 : content.split(/\r\n|\n|\r/).length),
+    [content],
+  );
   const wordCount = useMemo(() => {
     const trimmed = content.trim();
     return trimmed ? trimmed.split(/\s+/).length : 0;
@@ -710,7 +763,7 @@ export function DocumentEditor({
               </div>
               <blockquote className="tx-comment-quote">
                 {composerAnchorPreview.quote.length > 220
-                  ? `${composerAnchorPreview.quote.slice(0, 220)}…`
+                  ? `${sliceStartSafe(composerAnchorPreview.quote, 220)}…`
                   : composerAnchorPreview.quote}
               </blockquote>
               <textarea

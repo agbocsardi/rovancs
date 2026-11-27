@@ -72,9 +72,15 @@ export function DiffReview({
     setComposerBody("");
   }, [filePath, fromRev, toRev]);
 
-  const effectiveOldContent = diffData?.oldContent ?? null;
+  const effectiveOldContent = useMemo(() => {
+    if (!diffData || diffData.isBinary) return null;
+    if (fromRev === "working" && draftContent !== undefined) {
+      return draftContent;
+    }
+    return diffData.oldContent;
+  }, [diffData, fromRev, draftContent]);
   const effectiveNewContent = useMemo(() => {
-    if (!diffData) return null;
+    if (!diffData || diffData.isBinary) return null;
     if (toRev === "working" && draftContent !== undefined) {
       return draftContent;
     }
@@ -84,10 +90,10 @@ export function DiffReview({
   const oldFile = useMemo<FileContents | null>(() => {
     if (!filePath || effectiveOldContent === null) return null;
     return {
-      name: filePath,
+      name: diffData?.oldPath ?? filePath,
       contents: effectiveOldContent,
     };
-  }, [filePath, effectiveOldContent]);
+  }, [filePath, diffData?.oldPath, effectiveOldContent]);
 
   const newFile = useMemo<FileContents | null>(() => {
     if (!filePath || effectiveNewContent === null) return null;
@@ -98,10 +104,11 @@ export function DiffReview({
   }, [filePath, effectiveNewContent]);
 
   const hasUnsavedDraft =
-    toRev === "working" &&
-    draftContent !== undefined &&
     diffData != null &&
-    draftContent !== (diffData.newContent ?? "");
+    !diffData.isBinary &&
+    draftContent !== undefined &&
+    ((toRev === "working" && draftContent !== (diffData.newContent ?? "")) ||
+      (fromRev === "working" && draftContent !== (diffData.oldContent ?? "")));
 
   const isDeletedInWorkingTree =
     diffData?.status === "deleted" && toRev === "working";
@@ -354,9 +361,24 @@ export function DiffReview({
 
   const isIdentical =
     diffData != null &&
+    !diffData.isBinary &&
     (effectiveOldContent ?? "") === (effectiveNewContent ?? "") &&
     effectiveOldContent !== null &&
     effectiveNewContent !== null;
+
+  const hasFromRevOption = useMemo(
+    () => revisions.some((rev) => rev.id === fromRev),
+    [revisions, fromRev],
+  );
+  const hasToRevOption = useMemo(
+    () => revisions.some((rev) => rev.id === toRev),
+    [revisions, toRev],
+  );
+
+  const fileDisplayPath =
+    diffData?.oldPath && diffData.oldPath !== filePath && filePath
+      ? `${diffData.oldPath} → ${filePath}`
+      : filePath;
 
   return (
     <section className="tx-main-pane" aria-label="Diff review">
@@ -372,6 +394,9 @@ export function DiffReview({
               value={fromRev}
               onChange={(e) => onChangeRevisions(e.target.value, toRev)}
             >
+              {!hasFromRevOption && (
+                <option value={fromRev}>{fromRev}</option>
+              )}
               {revisions.map((rev) => (
                 <option key={rev.id} value={rev.id}>
                   {rev.label}
@@ -395,6 +420,9 @@ export function DiffReview({
               value={toRev}
               onChange={(e) => onChangeRevisions(fromRev, e.target.value)}
             >
+              {!hasToRevOption && (
+                <option value={toRev}>{toRev}</option>
+              )}
               {revisions.map((rev) => (
                 <option key={rev.id} value={rev.id}>
                   {rev.label}
@@ -469,12 +497,14 @@ export function DiffReview({
             <button
               type="button"
               className="tx-btn tx-btn-secondary tx-btn-sm"
-              disabled={isDeletedInWorkingTree}
+              disabled={isDeletedInWorkingTree || Boolean(diffData?.isBinary)}
               onClick={() => onEditCurrent(filePath)}
               title={
                 isDeletedInWorkingTree
                   ? "This file was deleted in the working tree"
-                  : "Open the current working version of this file in the editor"
+                  : diffData?.isBinary
+                    ? "Binary files cannot be opened in the text editor"
+                    : "Open the current working version of this file in the editor"
               }
             >
               Edit current
@@ -485,15 +515,15 @@ export function DiffReview({
 
       {filePath && (
         <div className="tx-review-filebar">
-          <span className="tx-pane-filepath" title={filePath}>
-            {filePath}
+          <span className="tx-pane-filepath" title={fileDisplayPath ?? filePath}>
+            {fileDisplayPath}
           </span>
           {diffData && (
             <span className={`tx-status-pill tx-status-${diffData.status}`}>
               {diffData.status}
             </span>
           )}
-          {hasUnsavedDraft && (
+          {hasUnsavedDraft && !diffData?.isBinary && (
             <span className="tx-badge tx-badge-accent">Includes your unsaved draft</span>
           )}
           <span className="tx-muted-hint tx-review-tip">
@@ -519,6 +549,13 @@ export function DiffReview({
           <div className="tx-empty-state">
             <p className="tx-empty-title">Could not load diff</p>
             <p className="tx-empty-sub">{diffError}</p>
+          </div>
+        ) : diffData?.isBinary ? (
+          <div className="tx-empty-state">
+            <p className="tx-empty-title">Binary file</p>
+            <p className="tx-empty-sub">
+              Binary file — cannot display plain-text diff for <code>{filePath}</code>.
+            </p>
           </div>
         ) : !diffData || (effectiveOldContent === null && effectiveNewContent === null) ? (
           <div className="tx-empty-state">

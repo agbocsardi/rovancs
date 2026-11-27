@@ -3,6 +3,8 @@ import type { SessionResult } from "../../shared/types.js";
 
 export interface FinishSummaryProps {
   result: SessionResult;
+  noWrite?: boolean;
+  revertedSavedFiles?: boolean;
   autoClosePending?: boolean;
   autoCloseBlocked?: boolean;
   onCancelAutoClose?: () => void;
@@ -10,6 +12,8 @@ export interface FinishSummaryProps {
 
 export function FinishSummary({
   result,
+  noWrite = false,
+  revertedSavedFiles = false,
   autoClosePending = false,
   autoCloseBlocked = false,
   onCancelAutoClose,
@@ -20,7 +24,11 @@ export function FinishSummary({
   const isSaveOnly = result.action === "save_only";
   const editedFiles = result.editedFiles;
   const writtenFilesCount = editedFiles.filter((f) => f.written).length;
-  const allWritten = editedFiles.length === writtenFilesCount;
+  const isNoWriteFinish =
+    !isCancelled &&
+    !isSaveOnly &&
+    (noWrite || (editedFiles.length > 0 && writtenFilesCount === 0));
+  const allWritten = !isNoWriteFinish && editedFiles.length === writtenFilesCount;
 
   const handleCopyReport = async () => {
     try {
@@ -43,14 +51,20 @@ export function FinishSummary({
                 ? "Session cancelled"
                 : isSaveOnly
                   ? "Saved to disk"
-                  : "Saved & sent to agent"}
+                  : isNoWriteFinish
+                    ? "Sent to agent (--no-write)"
+                    : "Saved & sent to agent"}
             </h2>
             <p className="tx-finish-subtitle">
               {isCancelled
-                ? "No changes were sent. You can safely close this tab."
+                ? revertedSavedFiles
+                  ? "Session cancelled and changes saved during this session were reverted on disk. You can safely close this tab."
+                  : "No changes were sent. You can safely close this tab."
                 : isSaveOnly
                   ? "Your edits have been saved to disk without requesting another agent turn."
-                  : "Your edits and annotations have been saved and delivered — you can close this tab."}
+                  : isNoWriteFinish
+                    ? "Edits and annotations were sent to the agent without modifying files on disk."
+                    : "Your edits and annotations have been saved and delivered — you can close this tab."}
             </p>
             {autoClosePending && (
               <p className="tx-finish-autoclose-note">

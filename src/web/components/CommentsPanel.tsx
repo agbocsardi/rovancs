@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { CommentItem } from "../../shared/types.js";
-import { formatLineRange } from "../lib/anchors.js";
+import { formatLineRange, sliceStartSafe } from "../lib/anchors.js";
 
 export interface CommentsPanelProps {
   comments: CommentItem[];
@@ -194,7 +194,7 @@ export function CommentsPanel({
                   {comment.anchor.quote && (
                     <blockquote className="tx-comment-card-quote">
                       {comment.anchor.quote.length > 150
-                        ? `${comment.anchor.quote.slice(0, 150)}…`
+                        ? `${sliceStartSafe(comment.anchor.quote, 150)}…`
                         : comment.anchor.quote}
                     </blockquote>
                   )}
