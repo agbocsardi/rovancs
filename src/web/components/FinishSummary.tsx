@@ -3,10 +3,17 @@ import type { SessionResult } from "../../shared/types.js";
 
 export interface FinishSummaryProps {
   result: SessionResult;
+  autoClosePending?: boolean;
   autoCloseBlocked?: boolean;
+  onCancelAutoClose?: () => void;
 }
 
-export function FinishSummary({ result, autoCloseBlocked = false }: FinishSummaryProps) {
+export function FinishSummary({
+  result,
+  autoClosePending = false,
+  autoCloseBlocked = false,
+  onCancelAutoClose,
+}: FinishSummaryProps) {
   const [copied, setCopied] = useState(false);
 
   const isCancelled = result.action === "cancel";
@@ -38,6 +45,20 @@ export function FinishSummary({ result, autoCloseBlocked = false }: FinishSummar
                 ? "No changes were sent. You can safely close this tab."
                 : "Your edits and annotations have been delivered — you can close this tab."}
             </p>
+            {autoClosePending && (
+              <p className="tx-finish-autoclose-note">
+                Closing tab in 3 seconds…{" "}
+                {onCancelAutoClose && (
+                  <button
+                    type="button"
+                    className="tx-inline-link-btn"
+                    onClick={onCancelAutoClose}
+                  >
+                    Keep open
+                  </button>
+                )}
+              </p>
+            )}
             {autoCloseBlocked && (
               <p className="tx-finish-autoclose-note">
                 Browser prevented automatic tab close — safe to close with ⌘W.

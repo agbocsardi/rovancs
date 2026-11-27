@@ -14,7 +14,6 @@ import type { FileChangeStatus, SessionMode, TreeFileEntry } from "../../shared/
 
 export interface FileTreePanelProps {
   mode: SessionMode;
-  workspaceName: string;
   entries: TreeFileEntry[];
   selectedFile: string | null;
   dirtyFiles: ReadonlySet<string>;
@@ -63,7 +62,6 @@ function computeInitialExpandedPaths(paths: readonly string[]): string[] {
 
 export function FileTreePanel({
   mode,
-  workspaceName,
   entries,
   selectedFile,
   dirtyFiles,
@@ -231,10 +229,9 @@ export function FileTreePanel({
       "--trees-selected-fg-override": "var(--tx-fg-strong)",
       "--trees-bg-muted-override": "var(--tx-hover)",
       "--trees-border-color-override": "var(--tx-border)",
-      "--trees-font-family-override": "var(--tx-font-ui)",
-      "--trees-font-size-override": "13.5px",
+      "--trees-font-family-override": "var(--tx-font-editor)",
+      "--trees-font-size-override": "12.5px",
       "--trees-padding-inline-override": "8px",
-      "--trees-row-height": "28px",
     } as React.CSSProperties;
   }, [theme]);
 
@@ -300,7 +297,7 @@ export function FileTreePanel({
         <input
           type="text"
           className="tx-tree-search-input"
-          placeholder={`Filter ${workspaceName}…`}
+          placeholder="Filter files…"
           value={searchText}
           onChange={(e) => setSearchText(e.target.value)}
           onKeyDown={(e) => {

@@ -1486,3 +1486,18 @@ body,
   max-height: 240px;
   overflow: auto;
 }
+
+.tx-inline-link-btn {
+  border: none;
+  background: none;
+  padding: 0;
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--tx-accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.tx-inline-link-btn:hover {
+  color: var(--tx-accent-hover);
+}

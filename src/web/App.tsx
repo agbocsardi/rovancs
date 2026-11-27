@@ -103,6 +103,7 @@ export function App() {
   const [codeFont, setCodeFont] = useState<CodeFontId>(getInitialCodeFont);
   const [autoClose, setAutoClose] = useState<boolean>(getInitialAutoClose);
   const [autoCloseBlocked, setAutoCloseBlocked] = useState(false);
+  const [autoClosePending, setAutoClosePending] = useState(false);
 
   const [session, setSession] = useState<SessionInitPayload | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
@@ -704,7 +705,9 @@ export function App() {
         setSessionResult(response.result);
 
         if (autoClose) {
+          setAutoClosePending(true);
           const t1 = window.setTimeout(() => {
+            setAutoClosePending(false);
             window.close();
             const t2 = window.setTimeout(() => {
               if (!window.closed) {
@@ -712,7 +715,7 @@ export function App() {
               }
             }, 200);
             autoCloseTimersRef.current.push(t2);
-          }, 80);
+          }, 3000);
           autoCloseTimersRef.current.push(t1);
         }
       } catch (err: unknown) {
@@ -759,6 +762,14 @@ export function App() {
     if (commentId) {
       setRightCollapsed(false);
     }
+  }, []);
+
+  const handleCancelAutoClose = useCallback(() => {
+    for (const id of autoCloseTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    autoCloseTimersRef.current = [];
+    setAutoClosePending(false);
   }, []);
 
   if (sessionError) {
@@ -814,12 +825,6 @@ export function App() {
             </span>
             <span className="tx-brand-name">rovancs</span>
           </div>
-          <span className="tx-topbar-sep" aria-hidden="true">
-            /
-          </span>
-          <span className="tx-workspace-name" title={session.workspaceRoot}>
-            {session.workspaceName}
-          </span>
         </div>
 
         <nav className="tx-mode-tabs" aria-label="Workflow mode">
@@ -940,7 +945,6 @@ export function App() {
       <div className="tx-workspace" ref={workspaceRef}>
         <FileTreePanel
           mode={mode}
-          workspaceName={session.workspaceName}
           entries={sidebarEntries}
           selectedFile={selectedFile}
           dirtyFiles={dirtyFiles}
@@ -1056,7 +1060,12 @@ export function App() {
       </div>
 
       {sessionResult && (
-        <FinishSummary result={sessionResult} autoCloseBlocked={autoCloseBlocked} />
+        <FinishSummary
+          result={sessionResult}
+          autoClosePending={autoClosePending}
+          autoCloseBlocked={autoCloseBlocked}
+          onCancelAutoClose={handleCancelAutoClose}
+        />
       )}
     </div>
   );
