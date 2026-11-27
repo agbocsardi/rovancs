@@ -7,28 +7,73 @@
 
 ## Two Workflows
 
-1. **Edit & Annotate (`edit`)** — Open one or more plain-text files in the browser to read, make direct edits, and attach exact text-span comments. When you finish, direct edits are written to disk and a structured report (diffs + anchored comments + optional general note) is returned to your coding agent.
-2. **Review Changes (`review`)** — Inspect diffs across past git commits, staged changes, or the working tree, anchor comments to additions or deletions, and optionally edit the current file version in the same session.
+### 1. Edit & Annotate (`rovancs edit`)
+
+Open one or more plain-text files in a soft-wrapped editor to read, make direct edits in place, and attach exact character-span comments that stay anchored as surrounding paragraphs change.
+
+![Edit & Annotate workflow in rovancs](docs/screenshots/edit-annotate.png)
+
+### 2. Review Changes (`rovancs review`)
+
+Inspect split or unified diffs across git commits, staged changes, or the working tree (including live unsaved drafts from Edit mode), anchor comments to additions or deletions, and jump straight into editing the current file when needed.
+
+![Review Changes workflow in rovancs](docs/screenshots/review-changes.png)
+
+### What Your Agent Receives Back
+
+When you click **Save & Send to Agent** (`⌘↵`), `rovancs` writes your direct edits to disk and returns a single structured Markdown report—unified diffs of what you changed yourself plus every span- and diff-anchored comment with quoted text and surrounding context:
+
+````markdown
+# Rovancs Session Finished
+Workspace: `/path/to/manuscript`
+
+## General Note
+Keep the prose terse and verify that Table 1 matches the N = 48 sample across Sections 1–3.
+
+## File Edits (already written to disk)
+- `sections/intro.tex` (+1 / -1, written)
+
+### `sections/intro.tex`
+```diff
+@@ -2,7 +2,7 @@
+-We argue that separating \emph{direct textual emendation} from \emph{span-anchored instruction} restores shared state between author and agent.
++We argue that separating \emph{direct textual emendation} from \emph{span-anchored instruction} restores shared ground truth between author and agent.
+```
+
+## Anchored Comments
+
+### `sections/intro.tex`
+- **L3**
+  > wherever an argument outruns its evidence
+  Anchor this contrast in Section 3's failure mode: chat-only rewrites silently drop \citep keys.
+
+- **L5 [deletions, 978d289..working]**
+  > This paper argues that separating \emph{direct emendation} from \emph{anchored instruction}...
+  Good cut—tightens the opening claim, but keep 'character-span anchor' in the new wording.
+````
+
+You can also press **`⌘S`** (**Save**) to write drafts to disk mid-session while keeping the tab open, **`Save & Done`** when you only wanted to touch up the prose yourself without triggering another agent turn, or **`Cancel`** to revert any mid-session saves and abort.
 
 ## Quick Start
 
 Requires Node.js >= 20.
 
 ```bash
+git clone https://github.com/agbocsardi/rovancs.git
+cd rovancs
 npm install
 npm run build
+npm link
 ```
 
-Open files for editing and annotation (after `npm link` or installing globally, or substitute `node dist/server/cli.js` when running from a local checkout):
+Open files for editing and annotation:
 
 ```bash
 rovancs edit paper.tex
 rovancs edit sections/intro.tex sections/methods.tex
-# Or from a local checkout without linking:
-node dist/server/cli.js edit paper.tex
 ```
 
-Review recent commits or working-tree changes:
+Review working-tree changes or past commits:
 
 ```bash
 rovancs review
@@ -36,59 +81,55 @@ rovancs review --from HEAD~3
 rovancs review --from main --to HEAD paper.tex
 ```
 
-Each command opens the local browser UI and waits until you click **Save & Send to Agent** (writes your edits to disk and sends diffs + anchored comments back to the agent), **Save & Done** (writes your touch-ups to disk and ends the session without asking for another agent turn; `⌘S` also saves in-place while you keep editing), or **Cancel**.
+*(Without `npm link`, substitute `node /path/to/rovancs/dist/server/cli.js` for `rovancs`.)*
 
-## MCP Configuration
+## Agent Integration (MCP + Skill)
 
-`rovancs` ships a stdio MCP server (`rovancs mcp`) exposing `rovancs_open` and `rovancs_review` for MCP-compatible agents (Claude Code, Pi, Cursor, Codex, etc.).
+### 1. MCP Server (`rovancs mcp`)
 
-Add it to your MCP client configuration (e.g., `.mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, or Codex MCP settings):
+`rovancs` includes a stdio MCP server exposing `rovancs_open` and `rovancs_review` (with progress heartbeats and automatic server cleanup on cancellation).
 
-```json
-{
-  "mcpServers": {
-    "rovancs": {
-      "command": "npx",
-      "args": ["-y", "rovancs", "mcp"]
-    }
-  }
-}
-```
-
-If running from a local checkout instead of an installed package:
+**Pi (`~/.pi/agent/mcp.json`):**
 
 ```json
 {
   "mcpServers": {
     "rovancs": {
-      "command": "node",
-      "args": ["/path/to/rovancs/dist/server/cli.js", "mcp"]
+      "command": "rovancs",
+      "args": ["mcp"],
+      "exposure": "direct",
+      "timeout": 86400,
+      "description": "Open plain-text files or git diffs in a local browser workspace for human editing and text-anchored comments"
     }
   }
 }
 ```
 
-## Installing the Agent Skill
+**Claude Code / Cursor / other MCP clients (`.mcp.json`, `~/.claude.json`, `.cursor/mcp.json`):**
 
-This repository bundles an [Agent Skill](https://agentskills.io) at `skills/rovancs/SKILL.md` that teaches coding agents when to launch `rovancs` and how to apply returned edits and anchored comments safely.
-
-Install via the `skills` CLI:
-
-```bash
-npx skills add agbocsardi/rovancs --skill rovancs
+```json
+{
+  "mcpServers": {
+    "rovancs": {
+      "command": "rovancs",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-Or install via the built-in CLI helper (installs to `~/.agents/skills/rovancs` by default, or pass `--project` / `--dest <dir>`):
+### 2. Bundled Agent Skill
+
+This repository ships an [Agent Skill](https://agentskills.io) at `skills/rovancs/SKILL.md` that teaches coding agents when to launch `rovancs` and how to reconcile your saved edits with anchored comments without overwriting your prose.
 
 ```bash
+# Built-in installer (copies to ~/.agents/skills/rovancs; pass --project for .agents/skills/rovancs)
 rovancs install-skill
-# Or from a local checkout:
-node dist/server/cli.js install-skill
-```
 
-Or link/copy directly into your global skills directory:
+# Or via the skills CLI from GitHub
+npx skills add agbocsardi/rovancs --skill rovancs
 
-```bash
+# Or symlink from a local checkout
 mkdir -p ~/.agents/skills
 ln -s /path/to/rovancs/skills/rovancs ~/.agents/skills/rovancs
 ```
