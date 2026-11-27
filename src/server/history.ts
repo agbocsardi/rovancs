@@ -19,7 +19,7 @@ const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
   "dist",
-  ".texnotator",
+  ".rovancs",
 ]);
 
 const BINARY_EXTENSIONS = new Set([

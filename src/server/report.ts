@@ -139,7 +139,7 @@ export function formatSessionReport(input: {
   const lines: string[] = [];
 
   const statusLabel = action === "finish" ? "Finished" : "Cancelled";
-  lines.push(`# Texnotator Session ${statusLabel}`);
+  lines.push(`# Rovancs Session ${statusLabel}`);
   lines.push(`Workspace: \`${workspaceRoot}\``);
 
   const trimmedNote = generalNote?.trim();

@@ -33,14 +33,14 @@ async function inferWorkspaceRoot(
 
 export async function startMcpServer(): Promise<void> {
   const server = new McpServer({
-    name: "texnotator",
+    name: "rovancs",
     version: "0.1.0",
   });
 
   server.registerTool(
-    "texnotator_open",
+    "rovancs_open",
     {
-      title: "Open files in Texnotator",
+      title: "Open files in Rovancs",
       description:
         "Open one or more plain-text files in the browser for collaborative editing and text-anchored commenting. Blocks until the user clicks Finish or Cancel, writes approved edits to disk, and returns a structured diff and anchored comments report.",
       inputSchema: {
@@ -67,7 +67,7 @@ export async function startMcpServer(): Promise<void> {
           files,
           openBrowser: openBrowser ?? true,
           onListening: (url) => {
-            console.error(`[texnotator] edit session listening at ${url}`);
+            console.error(`[rovancs] edit session listening at ${url}`);
           },
         });
 
@@ -90,7 +90,7 @@ export async function startMcpServer(): Promise<void> {
           content: [
             {
               type: "text",
-              text: `texnotator_open failed: ${message}`,
+              text: `rovancs_open failed: ${message}`,
             },
           ],
         };
@@ -99,9 +99,9 @@ export async function startMcpServer(): Promise<void> {
   );
 
   server.registerTool(
-    "texnotator_review",
+    "rovancs_review",
     {
-      title: "Review diff in Texnotator",
+      title: "Review diff in Rovancs",
       description:
         "Open a diff review session over git commits or working tree changes where the user can anchor comments to diff lines and edit the current version. Blocks until the user finishes or cancels and returns a structured report.",
       inputSchema: {
@@ -138,7 +138,7 @@ export async function startMcpServer(): Promise<void> {
           toRev,
           openBrowser: openBrowser ?? true,
           onListening: (url) => {
-            console.error(`[texnotator] review session listening at ${url}`);
+            console.error(`[rovancs] review session listening at ${url}`);
           },
         });
 
@@ -161,7 +161,7 @@ export async function startMcpServer(): Promise<void> {
           content: [
             {
               type: "text",
-              text: `texnotator_review failed: ${message}`,
+              text: `rovancs_review failed: ${message}`,
             },
           ],
         };
@@ -171,5 +171,5 @@ export async function startMcpServer(): Promise<void> {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("[texnotator] MCP stdio server ready");
+  console.error("[rovancs] MCP stdio server ready");
 }

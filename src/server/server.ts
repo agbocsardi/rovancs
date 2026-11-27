@@ -358,7 +358,7 @@ async function serveStaticFile(
       } catch {
         res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" });
         res.end(
-          "Texnotator web UI build not found in dist/web. Run `npm run build:web` first.",
+          "Rovancs web UI build not found in dist/web. Run `npm run build:web` first.",
         );
         return;
       }

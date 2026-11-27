@@ -26,7 +26,7 @@ import { FinishSummary } from "./components/FinishSummary.js";
 
 function getInitialTheme(): "dark" | "light" {
   try {
-    const saved = localStorage.getItem("texnotator:theme");
+    const saved = localStorage.getItem("rovancs.theme");
     if (saved === "dark" || saved === "light") return saved;
   } catch {
     // ignore storage errors
@@ -47,7 +47,7 @@ const CODE_FONT_OPTIONS: ReadonlyArray<{ id: CodeFontId; label: string }> = [
 
 function getInitialCodeFont(): CodeFontId {
   try {
-    const saved = localStorage.getItem("texnotator.codeFont");
+    const saved = localStorage.getItem("rovancs.codeFont");
     if (saved === "sans-mono" || saved === "libertinus-mono" || saved === "courier-prime") {
       return saved;
     }
@@ -59,7 +59,7 @@ function getInitialCodeFont(): CodeFontId {
 
 function getInitialAutoClose(): boolean {
   try {
-    const saved = localStorage.getItem("texnotator.autoClose");
+    const saved = localStorage.getItem("rovancs.autoClose");
     if (saved === "false") return false;
     if (saved === "true") return true;
   } catch {
@@ -111,13 +111,15 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [leftWidth, setLeftWidth] = useState<number>(() =>
-    readStoredWidth("texnotator.leftWidth", LEFT_DEFAULT_WIDTH, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH),
+    readStoredWidth("rovancs.leftWidth", LEFT_DEFAULT_WIDTH, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH),
   );
   const [rightWidth, setRightWidth] = useState<number>(() =>
-    readStoredWidth("texnotator.rightWidth", RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH),
+    readStoredWidth("rovancs.rightWidth", RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH),
   );
   const [draggingSide, setDraggingSide] = useState<"left" | "right" | null>(null);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const activeResizeCleanupRef = useRef<(() => void) | null>(null);
+  const autoCloseTimersRef = useRef<number[]>([]);
 
   // Loaded files & in-memory drafts
   const [baseContents, setBaseContents] = useState<Map<string, string>>(() => new Map());
@@ -161,7 +163,7 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     try {
-      localStorage.setItem("texnotator:theme", theme);
+      localStorage.setItem("rovancs.theme", theme);
     } catch {
       // ignore
     }
@@ -171,7 +173,7 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-code-font", codeFont);
     try {
-      localStorage.setItem("texnotator.codeFont", codeFont);
+      localStorage.setItem("rovancs.codeFont", codeFont);
     } catch {
       // ignore
     }
@@ -180,11 +182,22 @@ export function App() {
   // Persist auto-close preference
   useEffect(() => {
     try {
-      localStorage.setItem("texnotator.autoClose", String(autoClose));
+      localStorage.setItem("rovancs.autoClose", String(autoClose));
     } catch {
       // ignore
     }
   }, [autoClose]);
+
+  // Clean up any active resize drag or pending close timers on unmount
+  useEffect(() => {
+    return () => {
+      activeResizeCleanupRef.current?.();
+      for (const id of autoCloseTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      autoCloseTimersRef.current = [];
+    };
+  }, []);
 
   // Clamp sidebar widths against viewport width so center pane never collapses
   const clampSidebarWidth = useCallback(
@@ -240,12 +253,13 @@ export function App() {
     syncToViewport();
     window.addEventListener("resize", syncToViewport);
     return () => window.removeEventListener("resize", syncToViewport);
-  }, [clampSidebarWidth, sidebarCollapsed, rightCollapsed]);
+  }, [clampSidebarWidth, sidebarCollapsed, rightCollapsed, Boolean(session)]);
 
   const startResize = useCallback(
     (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      activeResizeCleanupRef.current?.();
 
       const startX = e.clientX;
       const startWidth = side === "left" ? leftWidthRef.current : rightWidthRef.current;
@@ -264,6 +278,7 @@ export function App() {
       document.body.style.userSelect = "none";
 
       let latestWidth = startWidth;
+      let finished = false;
 
       const onPointerMove = (moveEvent: PointerEvent) => {
         const delta = moveEvent.clientX - startX;
@@ -278,9 +293,13 @@ export function App() {
       };
 
       const finishDrag = () => {
+        if (finished) return;
+        finished = true;
+        activeResizeCleanupRef.current = null;
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("pointerup", finishDrag);
         window.removeEventListener("pointercancel", finishDrag);
+        handleEl.removeEventListener("lostpointercapture", finishDrag);
         try {
           if (handleEl.hasPointerCapture(pointerId)) {
             handleEl.releasePointerCapture(pointerId);
@@ -293,7 +312,7 @@ export function App() {
         setDraggingSide(null);
         try {
           localStorage.setItem(
-            side === "left" ? "texnotator.leftWidth" : "texnotator.rightWidth",
+            side === "left" ? "rovancs.leftWidth" : "rovancs.rightWidth",
             String(latestWidth),
           );
         } catch {
@@ -301,9 +320,11 @@ export function App() {
         }
       };
 
+      activeResizeCleanupRef.current = finishDrag;
       window.addEventListener("pointermove", onPointerMove);
       window.addEventListener("pointerup", finishDrag);
       window.addEventListener("pointercancel", finishDrag);
+      handleEl.addEventListener("lostpointercapture", finishDrag);
     },
     [clampSidebarWidth],
   );
@@ -321,7 +342,7 @@ export function App() {
       }
       try {
         localStorage.setItem(
-          side === "left" ? "texnotator.leftWidth" : "texnotator.rightWidth",
+          side === "left" ? "rovancs.leftWidth" : "rovancs.rightWidth",
           String(target),
         );
       } catch {
@@ -683,14 +704,16 @@ export function App() {
         setSessionResult(response.result);
 
         if (autoClose) {
-          window.setTimeout(() => {
+          const t1 = window.setTimeout(() => {
             window.close();
-            window.setTimeout(() => {
+            const t2 = window.setTimeout(() => {
               if (!window.closed) {
                 setAutoCloseBlocked(true);
               }
             }, 200);
+            autoCloseTimersRef.current.push(t2);
           }, 80);
+          autoCloseTimersRef.current.push(t1);
         }
       } catch (err: unknown) {
         setSubmitError(err instanceof Error ? err.message : String(err));
@@ -731,11 +754,18 @@ export function App() {
     return reviewFiles;
   }, [session, mode, reviewShowAllFiles, reviewFiles]);
 
+  const handleSelectCommentFromSurface = useCallback((commentId: string | null) => {
+    setActiveCommentId(commentId);
+    if (commentId) {
+      setRightCollapsed(false);
+    }
+  }, []);
+
   if (sessionError) {
     return (
       <div className="tx-boot-screen">
         <div className="tx-boot-card">
-          <h1>Unable to connect to texnotator</h1>
+          <h1>Unable to connect to rovancs</h1>
           <p>{sessionError}</p>
         </div>
       </div>
@@ -782,7 +812,7 @@ export function App() {
             <span className="tx-brand-mark" aria-hidden="true">
               §
             </span>
-            <span className="tx-brand-name">texnotator</span>
+            <span className="tx-brand-name">rovancs</span>
           </div>
           <span className="tx-topbar-sep" aria-hidden="true">
             /
@@ -966,7 +996,7 @@ export function App() {
                 onChangeContent={handleChangeContent}
                 onSyncAnchors={handleSyncAnchors}
                 onAddComment={handleAddComment}
-                onSelectComment={setActiveCommentId}
+                onSelectComment={handleSelectCommentFromSurface}
                 onResetFileDraft={handleResetFileDraft}
               />
             )
@@ -989,7 +1019,7 @@ export function App() {
               }}
               onAddComment={handleAddComment}
               onDeleteComment={handleDeleteComment}
-              onSelectComment={setActiveCommentId}
+              onSelectComment={handleSelectCommentFromSurface}
               onEditCurrent={handleEditCurrentFromReview}
             />
           )}

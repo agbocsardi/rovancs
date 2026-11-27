@@ -1,18 +1,18 @@
 ---
-name: texnotator
-description: Open plain-text, LaTeX, Markdown, Quarto, or source files in a local browser UI for human direct editing and text-anchored comments, or review git diffs across commits and working-tree changes with anchored feedback. Use when the user asks to annotate, review, mark up, edit together, or inspect diffs in texnotator, or when iterative human feedback on text files or past changes is needed.
+name: rovancs
+description: Open plain-text, LaTeX, Markdown, Quarto, or source files in a local browser UI for human direct editing and text-anchored comments, or review git diffs across commits and working-tree changes with anchored feedback. Use when the user asks to annotate, review, mark up, edit together, or inspect diffs in rovancs, or when iterative human feedback on text files or past changes is needed.
 ---
 
-# texnotator
+# rovancs
 
-Use `texnotator` to hand plain-text files or git diffs to the user in a lightweight browser UI, collect their direct edits and text-anchored comments, and receive a structured Markdown report back in your context.
+Use `rovancs` to hand plain-text files or git diffs to the user in a lightweight browser UI, collect their direct edits and text-anchored comments, and receive a structured Markdown report back in your context.
 
 ## 1. Choose the Right Workflow
 
 | Workflow | MCP Tool | CLI Command | Use When |
 | --- | --- | --- | --- |
-| **Edit & Annotate** | `texnotator_open` | `texnotator edit [files...]` | The user wants to read, directly edit, and attach exact text-span comments on one or more plain-text files (`.tex`, `.md`, `.qmd`, `.txt`, code). |
-| **Review Changes** | `texnotator_review` | `texnotator review [--from <rev>] [--to <rev>] [files...]` | The user wants to inspect diffs across past commits, turns, or the working tree, anchor comments to additions or deletions, and optionally edit the current file version in the same session. |
+| **Edit & Annotate** | `rovancs_open` | `rovancs edit [files...]` | The user wants to read, directly edit, and attach exact text-span comments on one or more plain-text files (`.tex`, `.md`, `.qmd`, `.txt`, code). |
+| **Review Changes** | `rovancs_review` | `rovancs review [--from <rev>] [--to <rev>] [files...]` | The user wants to inspect diffs across past commits, turns, or the working tree, anchor comments to additions or deletions, and optionally edit the current file version in the same session. |
 
 - `[files...]` is optional in both modes; pass explicit file paths when the session should focus on specific files (e.g. `paper.tex`, `sections/intro.tex`), or omit them to open the workspace file tree / changed files directly.
 - In review mode, omit `--from` / `--to` to review default working-tree changes, or specify git revisions (e.g. `--from HEAD~3`, `--from main --to HEAD`) to compare specific commits.
@@ -21,13 +21,13 @@ Use `texnotator` to hand plain-text files or git diffs to the user in a lightwei
 
 ### Prefer MCP Tools
 
-If `texnotator_open` or `texnotator_review` is available in your tool list, call it directly instead of shelling out:
+If `rovancs_open` or `rovancs_review` is available in your tool list, call it directly instead of shelling out:
 
-- **`texnotator_open`** — open file(s) in Edit & Annotate mode.
+- **`rovancs_open`** — open file(s) in Edit & Annotate mode.
   - `files` (`string[]`, optional): file paths to open and focus in the editor.
   - `workspace` (`string`, optional): workspace root directory path.
   - `openBrowser` (`boolean`, optional, default `true`): whether to automatically open the browser.
-- **`texnotator_review`** — open a git diff range (and optional file filter) in Review Changes mode.
+- **`rovancs_review`** — open a git diff range (and optional file filter) in Review Changes mode.
   - `workspace` (`string`, optional): workspace root directory path.
   - `fromRev` (`string`, optional): base git revision (commit hash, `HEAD`, `HEAD~1`, `staged`, or `EMPTY`).
   - `toRev` (`string`, optional, default `working`): target git revision.
@@ -39,11 +39,11 @@ If `texnotator_open` or `texnotator_review` is available in your tool list, call
 When MCP tools are not configured, run the CLI from the repository root:
 
 ```bash
-texnotator edit paper.tex sections/methods.tex
+rovancs edit paper.tex sections/methods.tex
 ```
 
 ```bash
-texnotator review --from HEAD~2
+rovancs review --from HEAD~2
 ```
 
 Common CLI flags:
@@ -59,7 +59,7 @@ Common CLI flags:
 
 ## 3. Interpret the Report & Act on It
 
-When the user completes a session, `texnotator` returns a structured Markdown report containing the action taken, any direct file edits, anchored comments, and an optional general note.
+When the user completes a session, `rovancs` returns a structured Markdown report containing the action taken, any direct file edits, anchored comments, and an optional general note.
 
 ### Action: `Finished` vs `Cancelled`
 
@@ -68,7 +68,7 @@ When the user completes a session, `texnotator` returns a structured Markdown re
 
 ### `## File Edits (already written to disk)`
 
-**Critical rule: `texnotator` writes the user's direct edits to disk before returning the report.**
+**Critical rule: `rovancs` writes the user's direct edits to disk before returning the report.**
 
 - The unified diff under `## File Edits (already written to disk)` is an **informational record of what the user changed themselves** during the session.
 - **Never revert, overwrite, or re-apply those diffs.**

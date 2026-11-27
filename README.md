@@ -1,6 +1,9 @@
-# texnotator
+# rovancs
 
-Lightweight local browser tool for collaborating with coding agents on plain-text files (`.tex`, `.md`, `.qmd`, `.txt`, and source code).
+> **ro·vancs** `/ˈro-vɒntʃ/` *(ROH-vahnch)* — *noun* \[Hungarian, from *ró* "to carve tally-notches, score, call to account"\]
+> 1. A strict, line-by-line audit, tally, or reckoning of stock and ledgers.
+> 2. *(fig., gimnázium)* The moment an unsparing turn-of-the-century schoolmaster puts on his pince-nez, uncorks the red ink, and goes over a pupil's composition margin by margin—emending clumsy phrasing directly and leaving pointed notes for revision.
+> 3. A lightweight local browser workspace for grading, editing, and leaving text-anchored marginalia on your coding agent's plain-text files (`.tex`, `.md`, `.qmd`, `.txt`, and source code) and commit history.
 
 ## Two Workflows
 
@@ -19,8 +22,8 @@ npm run build
 Open files for editing and annotation (after `npm link` or installing globally, or substitute `node dist/server/cli.js` when running from a local checkout):
 
 ```bash
-texnotator edit paper.tex
-texnotator edit sections/intro.tex sections/methods.tex
+rovancs edit paper.tex
+rovancs edit sections/intro.tex sections/methods.tex
 # Or from a local checkout without linking:
 node dist/server/cli.js edit paper.tex
 ```
@@ -28,25 +31,25 @@ node dist/server/cli.js edit paper.tex
 Review recent commits or working-tree changes:
 
 ```bash
-texnotator review
-texnotator review --from HEAD~3
-texnotator review --from main --to HEAD paper.tex
+rovancs review
+rovancs review --from HEAD~3
+rovancs review --from main --to HEAD paper.tex
 ```
 
 Each command opens the local browser UI and waits until you click **Finish & Send to Agent** (writes your edits to disk and prints the report to stdout) or **Cancel** (leaves files untouched).
 
 ## MCP Configuration
 
-`texnotator` ships a stdio MCP server (`texnotator mcp`) exposing `texnotator_open` and `texnotator_review` for MCP-compatible agents (Claude Code, Pi, Cursor, Codex, etc.).
+`rovancs` ships a stdio MCP server (`rovancs mcp`) exposing `rovancs_open` and `rovancs_review` for MCP-compatible agents (Claude Code, Pi, Cursor, Codex, etc.).
 
 Add it to your MCP client configuration (e.g., `.mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, or Codex MCP settings):
 
 ```json
 {
   "mcpServers": {
-    "texnotator": {
+    "rovancs": {
       "command": "npx",
-      "args": ["-y", "texnotator", "mcp"]
+      "args": ["-y", "rovancs", "mcp"]
     }
   }
 }
@@ -57,9 +60,9 @@ If running from a local checkout instead of an installed package:
 ```json
 {
   "mcpServers": {
-    "texnotator": {
+    "rovancs": {
       "command": "node",
-      "args": ["/path/to/texnotator/dist/server/cli.js", "mcp"]
+      "args": ["/path/to/rovancs/dist/server/cli.js", "mcp"]
     }
   }
 }
@@ -67,18 +70,18 @@ If running from a local checkout instead of an installed package:
 
 ## Installing the Agent Skill
 
-This repository bundles an [Agent Skill](https://agentskills.io) at `skills/texnotator/SKILL.md` that teaches coding agents when to launch `texnotator` and how to apply returned edits and anchored comments safely.
+This repository bundles an [Agent Skill](https://agentskills.io) at `skills/rovancs/SKILL.md` that teaches coding agents when to launch `rovancs` and how to apply returned edits and anchored comments safely.
 
 Install via the `skills` CLI:
 
 ```bash
-npx skills add <owner>/texnotator --skill texnotator
+npx skills add <owner>/rovancs --skill rovancs
 ```
 
-Or install via the built-in CLI helper (installs to `~/.agents/skills/texnotator` by default, or pass `--project` / `--dest <dir>`):
+Or install via the built-in CLI helper (installs to `~/.agents/skills/rovancs` by default, or pass `--project` / `--dest <dir>`):
 
 ```bash
-texnotator install-skill
+rovancs install-skill
 # Or from a local checkout:
 node dist/server/cli.js install-skill
 ```
@@ -87,5 +90,5 @@ Or link/copy directly into your global skills directory:
 
 ```bash
 mkdir -p ~/.agents/skills
-ln -s /path/to/texnotator/skills/texnotator ~/.agents/skills/texnotator
+ln -s /path/to/rovancs/skills/rovancs ~/.agents/skills/rovancs
 ```

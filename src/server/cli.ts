@@ -22,14 +22,14 @@ interface ParsedCli {
   noWrite: boolean;
 }
 
-const HELP_TEXT = `texnotator — collaborative browser editor & diff reviewer for plain-text files
+const HELP_TEXT = `rovancs — collaborative browser editor & diff reviewer for plain-text files
 
 Usage:
-  texnotator [files...]                Open files in edit mode
-  texnotator edit [files...]           Open files in edit mode
-  texnotator review [files...]         Open diff review mode
-  texnotator mcp                       Start the MCP stdio server
-  texnotator install-skill [options]   Install the bundled agent skill
+  rovancs [files...]                Open files in edit mode
+  rovancs edit [files...]           Open files in edit mode
+  rovancs review [files...]         Open diff review mode
+  rovancs mcp                       Start the MCP stdio server
+  rovancs install-skill [options]   Install the bundled agent skill
 
 Options:
   --cwd <dir>         Workspace root directory (inferred automatically if omitted)
@@ -44,8 +44,8 @@ Options:
   -v, --version       Show version
 
 Install-skill options:
-  --dest <dir>        Parent directory to install into (<dir>/texnotator)
-  --project           Install into <cwd>/.agents/skills/texnotator instead of ~/.agents/skills/texnotator
+  --dest <dir>        Parent directory to install into (<dir>/rovancs)
+  --project           Install into <cwd>/.agents/skills/rovancs instead of ~/.agents/skills/rovancs
 `;
 
 async function readPackageVersion(): Promise<string> {
@@ -233,7 +233,7 @@ function parseArgs(argv: string[]): ParsedCli {
 
 async function resolveBundledSkillDir(): Promise<string> {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidate = path.resolve(here, "../../skills/texnotator");
+  const candidate = path.resolve(here, "../../skills/rovancs");
   await fs.access(path.join(candidate, "SKILL.md"));
   return candidate;
 }
@@ -244,16 +244,16 @@ async function runInstallSkill(parsed: ParsedCli): Promise<void> {
 
   let targetDir: string;
   if (parsed.dest) {
-    targetDir = path.join(path.resolve(baseCwd, parsed.dest), "texnotator");
+    targetDir = path.join(path.resolve(baseCwd, parsed.dest), "rovancs");
   } else if (parsed.project) {
-    targetDir = path.join(baseCwd, ".agents", "skills", "texnotator");
+    targetDir = path.join(baseCwd, ".agents", "skills", "rovancs");
   } else {
-    targetDir = path.join(os.homedir(), ".agents", "skills", "texnotator");
+    targetDir = path.join(os.homedir(), ".agents", "skills", "rovancs");
   }
 
   await fs.mkdir(path.dirname(targetDir), { recursive: true });
   await fs.cp(sourceDir, targetDir, { recursive: true, force: true });
-  process.stdout.write(`Installed texnotator skill to ${targetDir}\n`);
+  process.stdout.write(`Installed rovancs skill to ${targetDir}\n`);
 }
 
 function isWithinDir(parentReal: string, childReal: string): boolean {
@@ -342,7 +342,7 @@ async function main(): Promise<void> {
     openBrowser: parsed.openBrowser,
     noWrite: parsed.noWrite,
     onListening: (url) => {
-      console.error(`texnotator listening on ${url}`);
+      console.error(`rovancs listening on ${url}`);
     },
   });
 
@@ -350,7 +350,7 @@ async function main(): Promise<void> {
   const handleSignal = (signal: NodeJS.Signals) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.error(`\nReceived ${signal}, closing texnotator session...`);
+    console.error(`\nReceived ${signal}, closing rovancs session...`);
     void running.close().finally(() => {
       process.exit(130);
     });
@@ -369,6 +369,6 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   const message = err instanceof Error ? err.message : String(err);
-  console.error(`texnotator error: ${message}`);
+  console.error(`rovancs error: ${message}`);
   process.exit(1);
 });
