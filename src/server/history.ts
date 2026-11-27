@@ -99,9 +99,86 @@ export function normalizeRelPath(inputPath: string): string {
   return cleaned;
 }
 
+async function assertPathWithinRoot(
+  rootReal: string,
+  targetAbs: string,
+  relPath: string,
+  errorLabel: string,
+): Promise<void> {
+  if (targetAbs === rootReal || targetAbs.startsWith(rootReal + path.sep)) {
+    return;
+  }
+  throw new UnsafePathError(`${errorLabel}: ${relPath}`);
+}
+
+/**
+ * Resolves a path (which may not exist yet) against the realpath of its nearest
+ * existing ancestor, detecting symlink escapes even through dangling symlinks.
+ */
+async function resolveThroughNearestExisting(
+  rootReal: string,
+  targetAbs: string,
+  relPath: string,
+  depth = 0,
+): Promise<string> {
+  if (depth > 40) {
+    throw new UnsafePathError(`Too many levels of symbolic links: ${relPath}`);
+  }
+
+  try {
+    return await fs.realpath(targetAbs);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  // If the path itself is a dangling symlink, resolve its link target and check recursively
+  try {
+    const stat = await fs.lstat(targetAbs);
+    if (stat.isSymbolicLink()) {
+      const linkTarget = await fs.readlink(targetAbs);
+      const nextTarget = path.resolve(path.dirname(targetAbs), linkTarget);
+      const resolvedLink = await resolveThroughNearestExisting(
+        rootReal,
+        nextTarget,
+        relPath,
+        depth + 1,
+      );
+      await assertPathWithinRoot(
+        rootReal,
+        resolvedLink,
+        relPath,
+        "Symlink target escapes workspace root",
+      );
+      return resolvedLink;
+    }
+  } catch (err) {
+    if (err instanceof UnsafePathError) throw err;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const parent = path.dirname(targetAbs);
+  if (parent === targetAbs) {
+    return targetAbs;
+  }
+  const parentResolved = await resolveThroughNearestExisting(
+    rootReal,
+    parent,
+    relPath,
+    depth + 1,
+  );
+  return path.resolve(parentResolved, path.basename(targetAbs));
+}
+
 /**
  * Validates that `relPath` stays strictly inside `workspaceRoot`.
- * Rejects empty paths, absolute paths, `..` traversal, NUL bytes, and symlink escapes.
+ * Rejects empty paths, absolute paths, `..` traversal, NUL bytes, and symlink escapes
+ * (including dangling symlinks).
  * Returns both the normalized POSIX relative path and the resolved absolute path.
  */
 export async function resolveSafePath(
@@ -134,24 +211,22 @@ export async function resolveSafePath(
   const candidateAbs = path.resolve(rootReal, ...cleanRel.split("/"));
 
   // Lexical containment check
-  if (
-    candidateAbs !== rootReal &&
-    !candidateAbs.startsWith(rootReal + path.sep)
-  ) {
-    throw new UnsafePathError(`Path escapes workspace root: ${relPath}`);
-  }
+  await assertPathWithinRoot(
+    rootReal,
+    candidateAbs,
+    relPath,
+    "Path escapes workspace root",
+  );
 
-  // Symlink escape check: walk existing ancestor/file via realpath
+  // Symlink escape check (handles existing targets, dangling symlinks, and symlinked ancestors)
   try {
     const targetReal = await fs.realpath(candidateAbs);
-    if (
-      targetReal !== rootReal &&
-      !targetReal.startsWith(rootReal + path.sep)
-    ) {
-      throw new UnsafePathError(
-        `Symlink target escapes workspace root: ${relPath}`,
-      );
-    }
+    await assertPathWithinRoot(
+      rootReal,
+      targetReal,
+      relPath,
+      "Symlink target escapes workspace root",
+    );
   } catch (err) {
     if (err instanceof UnsafePathError) throw err;
     const code = (err as NodeJS.ErrnoException).code;
@@ -159,31 +234,31 @@ export async function resolveSafePath(
       throw err;
     }
     if (!allowMissing) {
+      // Still reject dangling symlinks escaping root with UnsafePathError before ENOENT
+      const resolvedMissing = await resolveThroughNearestExisting(
+        rootReal,
+        candidateAbs,
+        relPath,
+      );
+      await assertPathWithinRoot(
+        rootReal,
+        resolvedMissing,
+        relPath,
+        "Symlink target escapes workspace root",
+      );
       throw err;
     }
-    // Verify nearest existing parent directory does not escape via symlink
-    let current = path.dirname(candidateAbs);
-    while (current.length >= rootReal.length) {
-      try {
-        const parentReal = await fs.realpath(current);
-        if (
-          parentReal !== rootReal &&
-          !parentReal.startsWith(rootReal + path.sep)
-        ) {
-          throw new UnsafePathError(
-            `Parent symlink escapes workspace root: ${relPath}`,
-          );
-        }
-        break;
-      } catch (parentErr) {
-        if (parentErr instanceof UnsafePathError) throw parentErr;
-        const parentCode = (parentErr as NodeJS.ErrnoException).code;
-        if (parentCode !== "ENOENT") throw parentErr;
-        const next = path.dirname(current);
-        if (next === current) break;
-        current = next;
-      }
-    }
+    const resolvedMissing = await resolveThroughNearestExisting(
+      rootReal,
+      candidateAbs,
+      relPath,
+    );
+    await assertPathWithinRoot(
+      rootReal,
+      resolvedMissing,
+      relPath,
+      "Symlink target escapes workspace root",
+    );
   }
 
   return { relPath: cleanRel, absPath: candidateAbs };
@@ -667,9 +742,26 @@ export class GitHistoryProvider implements HistoryProvider {
     // Case: toRev === "staged"
     if (to === STAGED_REV) {
       if (from === WORKING_REV) {
-        // Reverse of staged..working
-        const forward = await this.listChangedFiles(STAGED_REV, WORKING_REV);
-        return forward;
+        // Reverse of staged -> working: use -R and treat untracked files as deleted
+        const diffRes = await runGit(this.workspaceRoot, [
+          "diff",
+          "-R",
+          "--name-status",
+          "-M",
+          "-z",
+          "--",
+          ".",
+        ]);
+        const tracked =
+          diffRes.exitCode === 0
+            ? this.filterAndStripPrefix(
+                parseNullSeparatedNameStatus(diffRes.stdout),
+              )
+            : [];
+        const untrackedDeleted = (await this.listUntrackedEntries()).map(
+          (entry) => ({ path: entry.path, status: "deleted" as const }),
+        );
+        return mergeFileEntries(tracked, untrackedDeleted);
       }
       if (!hasHead && from === "HEAD") {
         const diffRes = await runGit(this.workspaceRoot, [
@@ -706,10 +798,17 @@ export class GitHistoryProvider implements HistoryProvider {
         : [];
     }
 
-    // Case: fromRev === "working" or "staged" -> commit B
+    // Case: fromRev === "working" or "staged" -> commit B (or EMPTY)
     if (from === WORKING_REV) {
+      if (to === EMPTY_REV || !hasHead) {
+        const ws = await this.listWorkspaceFiles();
+        return ws
+          .filter((e) => e.status !== "deleted")
+          .map((e) => ({ path: e.path, status: "deleted" as const }));
+      }
       const diffRes = await runGit(this.workspaceRoot, [
         "diff",
+        "-R",
         "--name-status",
         "-M",
         "-z",
@@ -717,21 +816,28 @@ export class GitHistoryProvider implements HistoryProvider {
         "--",
         ".",
       ]);
-      return diffRes.exitCode === 0
-        ? this.filterAndStripPrefix(
-            parseNullSeparatedNameStatus(diffRes.stdout),
-          )
-        : [];
+      const tracked =
+        diffRes.exitCode === 0
+          ? this.filterAndStripPrefix(
+              parseNullSeparatedNameStatus(diffRes.stdout),
+            )
+          : [];
+      const untrackedDeleted = (await this.listUntrackedEntries()).map(
+        (entry) => ({ path: entry.path, status: "deleted" as const }),
+      );
+      return mergeFileEntries(tracked, untrackedDeleted);
     }
 
     if (from === STAGED_REV) {
+      const targetTreeish = to === EMPTY_REV ? EMPTY_TREE_HASH : to;
       const diffRes = await runGit(this.workspaceRoot, [
         "diff",
+        "-R",
         "--cached",
         "--name-status",
         "-M",
         "-z",
-        to,
+        targetTreeish,
         "--",
         ".",
       ]);

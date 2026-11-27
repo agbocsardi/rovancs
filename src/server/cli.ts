@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SessionMode } from "../shared/types.js";
@@ -8,12 +9,14 @@ import { startMcpServer } from "./mcp.js";
 import { startSessionServer } from "./server.js";
 
 interface ParsedCli {
-  command: "edit" | "review" | "mcp" | "help" | "version";
+  command: "edit" | "review" | "mcp" | "install-skill" | "help" | "version";
   files: string[];
   cwd?: string;
   fromRev?: string;
   toRev?: string;
   port?: number;
+  dest?: string;
+  project: boolean;
   openBrowser: boolean;
   json: boolean;
   noWrite: boolean;
@@ -26,6 +29,7 @@ Usage:
   texnotator edit [files...]           Open files in edit mode
   texnotator review [files...]         Open diff review mode
   texnotator mcp                       Start the MCP stdio server
+  texnotator install-skill [options]   Install the bundled agent skill
 
 Options:
   --cwd <dir>         Workspace root directory (inferred automatically if omitted)
@@ -38,6 +42,10 @@ Options:
   --json              Print full JSON SessionResult to stdout
   -h, --help          Show this help message
   -v, --version       Show version
+
+Install-skill options:
+  --dest <dir>        Parent directory to install into (<dir>/texnotator)
+  --project           Install into <cwd>/.agents/skills/texnotator instead of ~/.agents/skills/texnotator
 `;
 
 async function readPackageVersion(): Promise<string> {
@@ -67,6 +75,8 @@ function parseArgs(argv: string[]): ParsedCli {
   let fromRev: string | undefined;
   let toRev: string | undefined;
   let port: number | undefined;
+  let dest: string | undefined;
+  let project = false;
   let openBrowser = true;
   let json = false;
   let noWrite = false;
@@ -85,6 +95,7 @@ function parseArgs(argv: string[]): ParsedCli {
       return {
         command: "help",
         files: [],
+        project: false,
         openBrowser: false,
         json: false,
         noWrite: false,
@@ -94,6 +105,7 @@ function parseArgs(argv: string[]): ParsedCli {
       return {
         command: "version",
         files: [],
+        project: false,
         openBrowser: false,
         json: false,
         noWrite: false,
@@ -159,6 +171,20 @@ function parseArgs(argv: string[]): ParsedCli {
       continue;
     }
 
+    if (arg === "--dest") {
+      dest = takeValue(arg, i);
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--dest=")) {
+      dest = arg.slice("--dest=".length);
+      continue;
+    }
+    if (arg === "--project") {
+      project = true;
+      continue;
+    }
+
     if (arg === "--no-open") {
       openBrowser = false;
       continue;
@@ -176,7 +202,11 @@ function parseArgs(argv: string[]): ParsedCli {
       throw new Error(`Unknown option: ${arg}`);
     }
 
-    if (!commandSet && files.length === 0 && (arg === "edit" || arg === "review" || arg === "mcp")) {
+    if (
+      !commandSet &&
+      files.length === 0 &&
+      (arg === "edit" || arg === "review" || arg === "mcp" || arg === "install-skill")
+    ) {
       command = arg;
       commandSet = true;
       continue;
@@ -193,10 +223,37 @@ function parseArgs(argv: string[]): ParsedCli {
     fromRev,
     toRev,
     port,
+    dest,
+    project,
     openBrowser,
     json,
     noWrite,
   };
+}
+
+async function resolveBundledSkillDir(): Promise<string> {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidate = path.resolve(here, "../../skills/texnotator");
+  await fs.access(path.join(candidate, "SKILL.md"));
+  return candidate;
+}
+
+async function runInstallSkill(parsed: ParsedCli): Promise<void> {
+  const sourceDir = await resolveBundledSkillDir();
+  const baseCwd = parsed.cwd ? path.resolve(parsed.cwd) : process.cwd();
+
+  let targetDir: string;
+  if (parsed.dest) {
+    targetDir = path.join(path.resolve(parsed.dest), "texnotator");
+  } else if (parsed.project) {
+    targetDir = path.join(baseCwd, ".agents", "skills", "texnotator");
+  } else {
+    targetDir = path.join(os.homedir(), ".agents", "skills", "texnotator");
+  }
+
+  await fs.mkdir(path.dirname(targetDir), { recursive: true });
+  await fs.cp(sourceDir, targetDir, { recursive: true, force: true });
+  process.stdout.write(`Installed texnotator skill to ${targetDir}\n`);
 }
 
 function isWithinDir(parentReal: string, childReal: string): boolean {
@@ -265,13 +322,20 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (parsed.command === "install-skill") {
+    await runInstallSkill(parsed);
+    return;
+  }
+
   const mode: SessionMode = parsed.command;
-  const workspaceRoot = await resolveWorkspaceRoot(parsed.cwd, parsed.files);
+  const baseCwd = parsed.cwd ? path.resolve(parsed.cwd) : process.cwd();
+  const resolvedFiles = parsed.files.map((f) => path.resolve(baseCwd, f));
+  const workspaceRoot = await resolveWorkspaceRoot(parsed.cwd, resolvedFiles);
 
   const running = await startSessionServer({
     workspaceRoot,
     mode,
-    files: parsed.files.length > 0 ? parsed.files : undefined,
+    files: resolvedFiles.length > 0 ? resolvedFiles : undefined,
     fromRev: parsed.fromRev,
     toRev: parsed.toRev,
     port: parsed.port,

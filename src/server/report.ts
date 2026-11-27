@@ -89,6 +89,33 @@ function formatBlockquote(text: string): string {
   return lines.map((line) => `> ${line}`).join("\n");
 }
 
+function formatInlineCode(text: string): string {
+  const singleLine = text.replace(/\r?\n/g, " ");
+  let maxBackticks = 0;
+  const matches = singleLine.match(/`+/g);
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxBackticks) maxBackticks = m.length;
+    }
+  }
+  const delimiter = "`".repeat(maxBackticks + 1);
+  const needsPadding =
+    singleLine.startsWith("`") ||
+    singleLine.endsWith("`") ||
+    (singleLine.startsWith(" ") && singleLine.endsWith(" ") && singleLine.trim().length > 0);
+  return needsPadding
+    ? `${delimiter} ${singleLine} ${delimiter}`
+    : `${delimiter}${singleLine}${delimiter}`;
+}
+
+function indentMultiline(text: string, prefix = "  "): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => (line.length > 0 ? `${prefix}${line}` : ""))
+    .join("\n");
+}
+
 function chooseFence(content: string, lang: string): string {
   let maxBackticks = 2;
   const matches = content.match(/`+/g);
@@ -182,12 +209,15 @@ export function formatSessionReport(input: {
         }
         if (ctxBefore || ctxAfter) {
           const ctxParts: string[] = [];
-          if (ctxBefore) ctxParts.push(`before: \`${ctxBefore}\``);
-          if (ctxAfter) ctxParts.push(`after: \`${ctxAfter}\``);
+          if (ctxBefore) ctxParts.push(`before: ${formatInlineCode(ctxBefore)}`);
+          if (ctxAfter) ctxParts.push(`after: ${formatInlineCode(ctxAfter)}`);
           lines.push(`  _Context: ${ctxParts.join(" | ")}_`);
         }
-        lines.push("");
-        lines.push(`  ${item.body.trim()}`);
+        const trimmedBody = item.body.trim();
+        if (trimmedBody) {
+          lines.push("");
+          lines.push(indentMultiline(trimmedBody, "  "));
+        }
       }
     }
   }

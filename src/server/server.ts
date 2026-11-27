@@ -521,6 +521,16 @@ export async function startSessionServer(
           history.listChangedFiles(fromRev, toRev),
         ]);
 
+        // Seed working-tree baseline when viewing working revision so switching to Edit
+        // or finishing preserves the initial working-tree content.
+        if (!baselines.has(safe.relPath)) {
+          if (toRev === WORKING_REV) {
+            baselines.set(safe.relPath, newContent ?? "");
+          } else if (fromRev === WORKING_REV) {
+            baselines.set(safe.relPath, oldContent ?? "");
+          }
+        }
+
         const listed = changed.find((c) => c.path === safe.relPath);
         const status = inferDiffStatus(oldContent, newContent, listed?.status);
 
@@ -553,12 +563,40 @@ export async function startSessionServer(
           return;
         }
 
-        // Normalize and validate all paths before writing anything
-        const normalizedEdits: FinishPayload["edits"] = [];
-        const editSafes = new Map<string, { relPath: string; absPath: string }>();
+        // Normalize, deduplicate (last entry wins), and pre-validate all targets before writing
+        const dedupedEdits = new Map<
+          string,
+          { edit: FinishPayload["edits"][number]; safe: { relPath: string; absPath: string } }
+        >();
 
         for (const edit of parsed.data.edits) {
           const safe = await resolveSafePath(workspaceRoot, edit.path);
+          try {
+            const stat = await fs.lstat(safe.absPath);
+            if (stat.isDirectory()) {
+              sendError(
+                res,
+                400,
+                `Cannot write file because target is a directory: ${safe.relPath}`,
+              );
+              return;
+            }
+          } catch (statErr) {
+            const code = (statErr as NodeJS.ErrnoException).code;
+            if (code !== "ENOENT") {
+              throw statErr;
+            }
+          }
+          dedupedEdits.set(safe.relPath, {
+            edit: { path: safe.relPath, content: edit.content },
+            safe,
+          });
+        }
+
+        const normalizedEdits: FinishPayload["edits"] = [];
+        const editSafes = new Map<string, { relPath: string; absPath: string }>();
+
+        for (const { edit, safe } of dedupedEdits.values()) {
           if (!baselines.has(safe.relPath)) {
             const disk = await history.readFileAtRevision(
               safe.relPath,
@@ -566,7 +604,7 @@ export async function startSessionServer(
             );
             baselines.set(safe.relPath, disk ?? "");
           }
-          normalizedEdits.push({ path: safe.relPath, content: edit.content });
+          normalizedEdits.push(edit);
           editSafes.set(safe.relPath, safe);
         }
 

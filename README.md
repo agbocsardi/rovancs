@@ -16,19 +16,21 @@ npm install
 npm run build
 ```
 
-Open files for editing and annotation:
+Open files for editing and annotation (after `npm link` or installing globally, or substitute `node dist/server/cli.js` when running from a local checkout):
 
 ```bash
-npx texnotator edit paper.tex
-npx texnotator edit sections/intro.tex sections/methods.tex
+texnotator edit paper.tex
+texnotator edit sections/intro.tex sections/methods.tex
+# Or from a local checkout without linking:
+node dist/server/cli.js edit paper.tex
 ```
 
 Review recent commits or working-tree changes:
 
 ```bash
-npx texnotator review
-npx texnotator review --from HEAD~3
-npx texnotator review --from main --to HEAD paper.tex
+texnotator review
+texnotator review --from HEAD~3
+texnotator review --from main --to HEAD paper.tex
 ```
 
 Each command opens the local browser UI and waits until you click **Finish & Send to Agent** (writes your edits to disk and prints the report to stdout) or **Cancel** (leaves files untouched).
@@ -73,10 +75,12 @@ Install via the `skills` CLI:
 npx skills add <owner>/texnotator --skill texnotator
 ```
 
-Or install via the built-in CLI helper (once available in the server CLI):
+Or install via the built-in CLI helper (installs to `~/.agents/skills/texnotator` by default, or pass `--project` / `--dest <dir>`):
 
 ```bash
 texnotator install-skill
+# Or from a local checkout:
+node dist/server/cli.js install-skill
 ```
 
 Or link/copy directly into your global skills directory:

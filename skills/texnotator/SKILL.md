@@ -11,10 +11,10 @@ Use `texnotator` to hand plain-text files or git diffs to the user in a lightwei
 
 | Workflow | MCP Tool | CLI Command | Use When |
 | --- | --- | --- | --- |
-| **Edit & Annotate** | `texnotator_open` | `texnotator edit <files...>` | The user wants to read, directly edit, and attach exact text-span comments on one or more plain-text files (`.tex`, `.md`, `.qmd`, `.txt`, code). |
+| **Edit & Annotate** | `texnotator_open` | `texnotator edit [files...]` | The user wants to read, directly edit, and attach exact text-span comments on one or more plain-text files (`.tex`, `.md`, `.qmd`, `.txt`, code). |
 | **Review Changes** | `texnotator_review` | `texnotator review [--from <rev>] [--to <rev>] [files...]` | The user wants to inspect diffs across past commits, turns, or the working tree, anchor comments to additions or deletions, and optionally edit the current file version in the same session. |
 
-- Pass explicit file paths when the session should focus on specific files (e.g. `paper.tex`, `sections/intro.tex`).
+- `[files...]` is optional in both modes; pass explicit file paths when the session should focus on specific files (e.g. `paper.tex`, `sections/intro.tex`), or omit them to open the workspace file tree / changed files directly.
 - In review mode, omit `--from` / `--to` to review default working-tree changes, or specify git revisions (e.g. `--from HEAD~3`, `--from main --to HEAD`) to compare specific commits.
 
 ## 2. How to Launch
@@ -23,8 +23,16 @@ Use `texnotator` to hand plain-text files or git diffs to the user in a lightwei
 
 If `texnotator_open` or `texnotator_review` is available in your tool list, call it directly instead of shelling out:
 
-- `texnotator_open` — open specific file(s) in Edit & Annotate mode.
-- `texnotator_review` — open a git diff range (and optional file filter) in Review Changes mode.
+- **`texnotator_open`** — open file(s) in Edit & Annotate mode.
+  - `files` (`string[]`, optional): file paths to open and focus in the editor.
+  - `workspace` (`string`, optional): workspace root directory path.
+  - `openBrowser` (`boolean`, optional, default `true`): whether to automatically open the browser.
+- **`texnotator_review`** — open a git diff range (and optional file filter) in Review Changes mode.
+  - `workspace` (`string`, optional): workspace root directory path.
+  - `fromRev` (`string`, optional): base git revision (commit hash, `HEAD`, `HEAD~1`, `staged`, or `EMPTY`).
+  - `toRev` (`string`, optional, default `working`): target git revision.
+  - `files` (`string[]`, optional): file paths to focus in the review.
+  - `openBrowser` (`boolean`, optional, default `true`): whether to automatically open the browser.
 
 ### CLI Fallback
 
@@ -37,6 +45,13 @@ texnotator edit paper.tex sections/methods.tex
 ```bash
 texnotator review --from HEAD~2
 ```
+
+Common CLI flags:
+- `--from <rev>` / `--base <rev>` — base revision for review mode (`--base` is an alias for `--from`).
+- `--to <rev>` — target revision for review mode (default: `working`).
+- `--cwd <dir>` — workspace root directory (inferred automatically if omitted).
+- `--no-open` — print the local URL without auto-opening a browser tab.
+- `--json` — print the full JSON `SessionResult` to stdout instead of Markdown.
 
 - **Blocking behavior:** The CLI opens the local browser UI and **blocks until the user clicks _Finish & Send to Agent_ or _Cancel_**.
 - **Timeouts:** Humans may spend several minutes reading, editing, and commenting. Run the CLI command with **no short timeout** (use an unbounded or long timeout) and wait for stdout rather than polling or killing the process early.
@@ -63,7 +78,7 @@ When the user completes a session, `texnotator` returns a structured Markdown re
 
 Each comment is grouped by file and includes location metadata, a quoted passage, and the user's instruction or question:
 
-1. **Editor span comments** (`L<start>–L<end>`):
+1. **Editor span comments** (`L<n>` or `L<start>–L<end>`):
    - Line numbers refer to the **post-edit file currently on disk**.
    - Includes the exact `quote` and optional `contextBefore` / `contextAfter` snippets.
 2. **Diff comments** (`[additions|deletions, <fromRev>..<toRev>]`):
