@@ -221,7 +221,7 @@ export function FileTreePanel({
   const treeStyles = useMemo<React.CSSProperties>(() => {
     return {
       colorScheme: theme,
-      "--trees-bg-override": "transparent",
+      "--trees-bg-override": "var(--tx-bg-subtle)",
       "--trees-fg-override": "var(--tx-fg)",
       "--trees-fg-muted-override": "var(--tx-fg-muted)",
       "--trees-accent-override": "var(--tx-accent)",
