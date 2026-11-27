@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
@@ -143,11 +144,24 @@ async function runManagedMcpSession(
   }
 }
 
+async function readPackageVersion(): Promise<string> {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const raw = await fs.readFile(path.resolve(here, "../../package.json"), "utf8");
+    const parsed = JSON.parse(raw) as { version?: string };
+    if (parsed.version) return parsed.version;
+  } catch {
+    // fallback
+  }
+  return "0.1.2";
+}
+
 export async function startMcpServer(): Promise<void> {
+  const version = await readPackageVersion();
   const server = new McpServer(
     {
       name: "rovancs",
-      version: "0.1.1",
+      version,
     },
     {
       instructions:

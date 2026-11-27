@@ -2,8 +2,10 @@
 
 > **ro·vancs** `/ˈro-vɒntʃ/` *(ROH-vahnch)* — *noun* \[Hungarian, from *ró* "to carve tally-notches, score, call to account"\]
 > 1. A strict, line-by-line audit, tally, or reckoning of stock and ledgers.
-> 2. *(fig., gimnázium)* The moment an unsparing turn-of-the-century schoolmaster puts on his pince-nez, uncorks the red ink, and goes over a pupil's composition margin by margin—emending clumsy phrasing directly and leaving pointed notes for revision.
+> 2. *(fig., gimnázium)* The moment an unsparing schoolmaster puts on his glasses, uncorks the red ink, and goes over a pupil's homework margin by margin; underlining clumsy phrasing directly and leaving pointed notes for revision.
 > 3. A lightweight local browser workspace for grading, editing, and leaving text-anchored marginalia on your coding agent's plain-text files (`.tex`, `.md`, `.qmd`, `.txt`, and source code) and commit history.
+
+This tool was born from my need to do multi-turn revisions on plain text files with agents. Think Overleaf, but instead of human collaborators you're working with the agent! 
 
 ## Two Workflows
 
