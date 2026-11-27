@@ -17,7 +17,8 @@ export interface DiffReviewProps {
   diffData: DiffFileResponse | null;
   diffLoading: boolean;
   diffError: string | null;
-  draftContent: string | undefined;
+  /** In-memory draft for a working-tree path, only when it differs from the loaded base. */
+  getDirtyDraft: (path: string) => string | undefined;
   comments: CommentItem[];
   activeCommentId: string | null;
   theme: "dark" | "light";
@@ -44,7 +45,7 @@ export function DiffReview({
   diffData,
   diffLoading,
   diffError,
-  draftContent,
+  getDirtyDraft,
   comments,
   activeCommentId,
   theme,
@@ -71,6 +72,11 @@ export function DiffReview({
     setPendingRange(null);
     setComposerBody("");
   }, [filePath, fromRev, toRev]);
+
+  // On reverse ranges (working -> rev) a rename's working-tree path is `oldPath`.
+  const workingPath =
+    fromRev === "working" ? (diffData?.oldPath ?? filePath) : filePath;
+  const draftContent = workingPath ? getDirtyDraft(workingPath) : undefined;
 
   const effectiveOldContent = useMemo(() => {
     if (!diffData || diffData.isBinary) return null;
@@ -111,7 +117,8 @@ export function DiffReview({
       (fromRev === "working" && draftContent !== (diffData.oldContent ?? "")));
 
   const isDeletedInWorkingTree =
-    diffData?.status === "deleted" && toRev === "working";
+    (diffData?.status === "deleted" && toRev === "working") ||
+    (diffData?.status === "added" && fromRev === "working");
 
   const commentsForActiveDiff = useMemo(() => {
     if (!filePath) return [];
@@ -498,7 +505,7 @@ export function DiffReview({
               type="button"
               className="tx-btn tx-btn-secondary tx-btn-sm"
               disabled={isDeletedInWorkingTree || Boolean(diffData?.isBinary)}
-              onClick={() => onEditCurrent(filePath)}
+              onClick={() => onEditCurrent(workingPath ?? filePath)}
               title={
                 isDeletedInWorkingTree
                   ? "This file was deleted in the working tree"
@@ -575,7 +582,7 @@ export function DiffReview({
             <button
               type="button"
               className="tx-btn tx-btn-secondary"
-              onClick={() => onEditCurrent(filePath)}
+              onClick={() => onEditCurrent(workingPath ?? filePath)}
             >
               Edit current file
             </button>

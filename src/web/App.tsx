@@ -391,6 +391,7 @@ export function App() {
       .then((payload) => {
         if (cancelled) return;
         setSession(payload);
+        setHasSavedToDisk(payload.hasSavedToDisk);
         setMode(payload.isGitRepo ? payload.mode : "edit");
         setFromRev(payload.defaultFromRev);
         setToRev(payload.defaultToRev);
@@ -506,6 +507,10 @@ export function App() {
     return set;
   }, [draftContents, baseContents]);
 
+  const getDirtyDraft = useCallback(
+    (p: string) => (dirtyFiles.has(p) ? draftContents.get(p) : undefined),
+    [dirtyFiles, draftContents],
+  );
   const dirtyFilesRef = useRef(dirtyFiles);
   dirtyFilesRef.current = dirtyFiles;
 
@@ -891,8 +896,8 @@ export function App() {
     try {
       const response = await saveDrafts({ edits });
       const savedPaths = response.result.savedPaths;
+      setHasSavedToDisk(response.result.hasSavedToDisk);
       if (savedPaths.length > 0) {
-        setHasSavedToDisk(true);
         setSaveSeq((s) => s + 1);
       }
       setDiskContents((prev) => {
@@ -1351,7 +1356,7 @@ export function App() {
               diffData={diffData}
               diffLoading={diffLoading}
               diffError={diffError}
-              draftContent={effectiveReviewFile ? draftContents.get(effectiveReviewFile) : undefined}
+              getDirtyDraft={getDirtyDraft}
               comments={comments}
               activeCommentId={activeCommentId}
               theme={theme}

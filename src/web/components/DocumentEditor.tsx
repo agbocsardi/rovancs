@@ -505,6 +505,13 @@ export function DocumentEditor({
         }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
+            // Keep an open composer's range on the same text while the doc is edited.
+            const changes = update.changes;
+            setComposerRange((r) => {
+              if (!r) return r;
+              const from = changes.mapPos(r.from, 1);
+              return { from, to: Math.max(from, changes.mapPos(r.to, -1)) };
+            });
             if (!suppressingExternalSyncRef.current) {
               const nextDoc = update.state.doc.toString();
               onChangeContentRef.current(filePathRef.current, nextDoc);

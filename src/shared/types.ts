@@ -70,6 +70,8 @@ export interface SessionInitPayload {
   workspaceName: string;
   isGitRepo: boolean;
   noWrite: boolean;
+  /** True when mid-session saves exist that Cancel would revert (survives reloads). */
+  hasSavedToDisk: boolean;
   initialFile: string | null;
   targetFiles: string[];
   files: TreeFileEntry[];
@@ -115,6 +117,7 @@ export interface SavePayload {
 
 export interface SaveResult {
   savedPaths: string[];
+  hasSavedToDisk: boolean;
 }
 
 export interface FileDiffSummary {

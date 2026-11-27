@@ -186,6 +186,11 @@ async function canonicalizeAllowingMissing(
     const seg = queue.shift()!;
     if (seg === ".") continue;
     if (seg === "..") {
+      // POSIX cannot traverse `..` through a missing component; allowing it here
+      // would skip lstat on later segments (symlink escape via `nope/../link`).
+      if (missingTail) {
+        throw new UnsafePathError(`Path traverses a missing directory: ${relLabel}`);
+      }
       current = path.dirname(current);
       continue;
     }
@@ -406,26 +411,8 @@ async function isEditableWorkspaceFile(
     return false;
   }
 
-  if (lstat.isSymbolicLink()) {
-    try {
-      const targetReal = await fs.realpath(candidateAbs);
-      if (targetReal !== rootReal && !targetReal.startsWith(rootReal + path.sep)) {
-        return false;
-      }
-      const targetRel = normalizeRelPath(path.relative(rootReal, targetReal));
-      if (!targetRel || hasForbiddenGitSegment(targetRel)) {
-        return false;
-      }
-      const targetStat = await fs.stat(targetReal);
-      if (!targetStat.isFile()) {
-        return false;
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
+  // Symlinks are not offered as editable entries: the server canonicalizes them
+  // to their target, so listing both would give the client two buffers for one file.
   return lstat.isFile();
 }
 
@@ -435,11 +422,16 @@ async function runGit(
   options: { maxBuffer?: number } = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   try {
-    const { stdout, stderr } = await execFileAsync("git", args, {
-      cwd,
-      encoding: "utf8",
-      maxBuffer: options.maxBuffer ?? 32 * 1024 * 1024,
-    });
+    // Pin configs that would change output format/paths under us.
+    const { stdout, stderr } = await execFileAsync(
+      "git",
+      ["-c", "diff.relative=false", "-c", "status.showUntrackedFiles=all", ...args],
+      {
+        cwd,
+        encoding: "utf8",
+        maxBuffer: options.maxBuffer ?? 32 * 1024 * 1024,
+      },
+    );
     return { stdout, stderr, exitCode: 0 };
   } catch (err) {
     const execErr = err as Error & {
@@ -1388,11 +1380,7 @@ export class NoGitHistoryProvider implements HistoryProvider {
             entries.push({ path: rel, status: "unchanged" });
           }
         } else if (d.isSymbolicLink()) {
-          const editable = await isEditableWorkspaceFile(this.workspaceRoot, rel);
-          if (editable && !seen.has(rel)) {
-            seen.add(rel);
-            entries.push({ path: rel, status: "unchanged" });
-          }
+          continue;
         }
       }
     };

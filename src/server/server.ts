@@ -511,6 +511,13 @@ export async function startSessionServer(
 ): Promise<RunningSessionServer> {
   const workspaceRoot = await fs.realpath(options.workspaceRoot);
   const history = await createHistoryProvider(workspaceRoot);
+  // Resolve revisions before binding/opening the browser so bad --from/--to fail fast.
+  const defaults = await determineDefaultRevisions(
+    history,
+    options.mode,
+    options.fromRev,
+    options.toRev,
+  );
   const webDir = await resolveExistingWebDir();
   const sessionId = crypto.randomUUID();
   const { targetFiles, focusDirPrefixes } = await normalizeRequestedFiles(
@@ -682,15 +689,9 @@ export async function startSessionServer(
       }
 
       if (method === "GET" && pathname === "/api/session") {
-        const [files, revisions, defaults] = await Promise.all([
+        const [files, revisions] = await Promise.all([
           history.listWorkspaceFiles(),
           history.listRevisions(40),
-          determineDefaultRevisions(
-            history,
-            options.mode,
-            options.fromRev,
-            options.toRev,
-          ),
         ]);
 
         // Ensure explicitly requested target files appear in file list if new/missing
@@ -729,6 +730,7 @@ export async function startSessionServer(
           workspaceName: path.basename(workspaceRoot) || workspaceRoot,
           isGitRepo: history.isGitRepo,
           noWrite: Boolean(options.noWrite),
+          hasSavedToDisk: savedOnDiskPaths.size > 0,
           initialFile,
           targetFiles,
           files: mergedFiles,
@@ -908,16 +910,22 @@ export async function startSessionServer(
               continue;
             }
             if (currentDisk === edit.content) {
+              if (edit.content === baseline) savedOnDiskPaths.delete(edit.path);
               savedPaths.push(edit.path);
               continue;
             }
             await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
             await fs.writeFile(safe.absPath, edit.content, "utf8");
-            savedOnDiskPaths.add(edit.path);
+            // Back at baseline: nothing for Cancel to revert anymore.
+            if (edit.content === baseline) savedOnDiskPaths.delete(edit.path);
+            else savedOnDiskPaths.add(edit.path);
             savedPaths.push(edit.path);
           }
 
-          sendJson(res, 200, { ok: true, result: { savedPaths } });
+          sendJson(res, 200, {
+            ok: true,
+            result: { savedPaths, hasSavedToDisk: savedOnDiskPaths.size > 0 },
+          });
         });
         return;
       }
@@ -948,14 +956,14 @@ export async function startSessionServer(
 
           const { normalizedEdits, editSafes } = validated;
 
-          const normalizedComments: FinishPayload["comments"] = [];
-          for (const comment of parsed.data.comments) {
-            const safe = await resolveSafePath(workspaceRoot, comment.filePath);
-            normalizedComments.push({
+          // Comments are metadata (never written) and may anchor to historical
+          // revisions, so validate lexically instead of following working-tree symlinks.
+          const normalizedComments: FinishPayload["comments"] = parsed.data.comments.map(
+            (comment) => ({
               ...comment,
-              filePath: safe.relPath,
-            });
-          }
+              filePath: resolveLexicalRelPath(comment.filePath),
+            }),
+          );
 
           const action = parsed.data.action;
           const shouldWrite =
@@ -1098,6 +1106,8 @@ export async function startSessionServer(
     new Promise((resolve) => {
       server.close(() => resolve());
       server.closeIdleConnections?.();
+      // Don't let a stalled/keep-alive socket block the result forever.
+      setTimeout(() => server.closeAllConnections?.(), 500).unref();
     });
 
   await new Promise<void>((resolve, reject) => {
