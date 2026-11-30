@@ -41,6 +41,8 @@ interface ParsedCli {
   cwd?: string;
   fromRev?: string;
   toRev?: string;
+  fromSession?: string;
+  replies?: string;
   port?: number;
   dest?: string;
   project: boolean;
@@ -70,6 +72,10 @@ Options:
   --from <rev>        Base revision for review mode (alias: --base)
   --base <rev>        Alias for --from
   --to <rev>          Target revision for review mode (default: working)
+  --from-session <id|latest>
+                      Base review diff on a prior rovancs session snapshot
+  --replies <json|@path>
+                      JSON object mapping prior comment IDs (e.g. c1) to replies
   --port <n>          Port to listen on (default: ephemeral)
   --no-open           Do not automatically open the browser
   --no-write          Do not write edits to disk on finish
@@ -165,6 +171,8 @@ function parseArgs(argv: string[]): ParsedCli {
   let cwd: string | undefined;
   let fromRev: string | undefined;
   let toRev: string | undefined;
+  let fromSession: string | undefined;
+  let replies: string | undefined;
   let port: number | undefined;
   let dest: string | undefined;
   let project = false;
@@ -251,6 +259,42 @@ function parseArgs(argv: string[]): ParsedCli {
     }
     if (arg.startsWith("--to=")) {
       toRev = arg.slice("--to=".length);
+      continue;
+    }
+
+    if (arg === "--from-session") {
+      const val = takeValue(arg, i).trim();
+      if (!val) {
+        throw new Error("Missing value for --from-session");
+      }
+      fromSession = val;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--from-session=")) {
+      const val = arg.slice("--from-session=".length).trim();
+      if (!val) {
+        throw new Error("Missing value for --from-session");
+      }
+      fromSession = val;
+      continue;
+    }
+
+    if (arg === "--replies") {
+      const val = takeValue(arg, i).trim();
+      if (!val) {
+        throw new Error("Missing value for --replies");
+      }
+      replies = val;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--replies=")) {
+      const val = arg.slice("--replies=".length).trim();
+      if (!val) {
+        throw new Error("Missing value for --replies");
+      }
+      replies = val;
       continue;
     }
 
@@ -345,6 +389,8 @@ function parseArgs(argv: string[]): ParsedCli {
     cwd,
     fromRev,
     toRev,
+    fromSession,
+    replies,
     port,
     dest,
     project,
@@ -838,6 +884,58 @@ async function filterTargetFiles(
   return kept;
 }
 
+const MAX_REPLIES_FILE_BYTES = 1024 * 1024; // 1 MiB
+
+async function parseCommentRepliesArg(
+  raw: string,
+): Promise<Record<string, string>> {
+  let jsonText: string;
+  if (raw.startsWith("@")) {
+    const filePath = raw.slice(1).trim();
+    if (!filePath) {
+      throw new Error("Missing file path after '@' in --replies");
+    }
+    const resolvedPath = path.resolve(process.cwd(), filePath);
+    const stat = await fs.stat(resolvedPath);
+    if (!stat.isFile()) {
+      throw new Error(`--replies file is not a regular file: ${resolvedPath}`);
+    }
+    if (stat.size > MAX_REPLIES_FILE_BYTES) {
+      throw new Error(
+        `--replies file exceeds ${MAX_REPLIES_FILE_BYTES} bytes: ${resolvedPath}`,
+      );
+    }
+    jsonText = await fs.readFile(resolvedPath, "utf8");
+  } else {
+    jsonText = raw;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText) as unknown;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid JSON for --replies: ${msg}`);
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      'Invalid --replies value: expected a JSON object mapping comment IDs to strings (e.g. \'{"c1":"Fixed"}\')',
+    );
+  }
+
+  const replies: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value !== "string") {
+      throw new Error(
+        `Invalid --replies value for "${key}": expected a string`,
+      );
+    }
+    replies[key] = value;
+  }
+  return replies;
+}
+
 async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
   if (rawArgs[0] === "archive") {
@@ -882,6 +980,9 @@ async function main(): Promise<void> {
   const resolvedFiles = parsed.files.map((f) => path.resolve(baseCwd, f));
   const workspaceRoot = await resolveWorkspaceRoot(parsed.cwd, resolvedFiles);
   const filteredFiles = await filterTargetFiles(workspaceRoot, resolvedFiles);
+  const commentReplies = parsed.replies
+    ? await parseCommentRepliesArg(parsed.replies)
+    : undefined;
 
   const running = await startSessionServer({
     workspaceRoot,
@@ -889,6 +990,8 @@ async function main(): Promise<void> {
     files: filteredFiles.length > 0 ? filteredFiles : undefined,
     fromRev: parsed.fromRev,
     toRev: parsed.toRev,
+    fromSession: parsed.fromSession,
+    commentReplies,
     port: parsed.port,
     openBrowser: parsed.openBrowser,
     noWrite: parsed.noWrite,

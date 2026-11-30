@@ -63,6 +63,24 @@ export interface CommentItem {
   createdAt: string;
 }
 
+export interface PriorCommentItem {
+  refId: string;
+  id: string;
+  filePath: string;
+  body: string;
+  anchor: CommentAnchor;
+  createdAt: string;
+  agentReply?: string;
+}
+
+export interface PriorSessionContext {
+  sessionId: string;
+  snapshotRev: string;
+  timestamp: string;
+  generalNote?: string;
+  comments: PriorCommentItem[];
+}
+
 export interface SessionInitPayload {
   sessionId: string;
   mode: SessionMode;
@@ -78,6 +96,7 @@ export interface SessionInitPayload {
   revisions: RevisionRef[];
   defaultFromRev: string;
   defaultToRev: string;
+  priorSession?: PriorSessionContext;
 }
 
 export interface DiffFileResponse {
@@ -135,4 +154,5 @@ export interface SessionResult {
   editedFiles: FileDiffSummary[];
   comments: CommentItem[];
   formattedReport: string;
+  snapshotId?: string;
 }

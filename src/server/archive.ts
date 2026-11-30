@@ -181,14 +181,16 @@ export function getDefaultConfigDir(): string {
   return path.join(xdgConfig, "rovancs");
 }
 
-export function getDefaultDataDir(): string {
+export function getDefaultDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   if (process.platform === "win32") {
     const localAppData =
-      process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+      env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
     return path.join(localAppData, "rovancs");
   }
   const xdgData =
-    process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+    env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
   return path.join(xdgData, "rovancs");
 }
 

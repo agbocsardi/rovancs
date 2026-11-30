@@ -27,12 +27,21 @@ If `rovancs_open` or `rovancs_review` (or `mcp__rovancs__rovancs_open` / `mcp__r
   - `files` (`string[]`, optional): file paths to open and focus in the editor.
   - `workspace` (`string`, optional): workspace root directory path.
   - `openBrowser` (`boolean`, optional, default `true`): whether to automatically open the browser.
-- **`rovancs_review`** — open a git diff range (and optional file filter) in Review Changes mode.
+- **`rovancs_review`** — open a git diff range or post-session snapshot diff (and optional file filter) in Review Changes mode.
   - `workspace` (`string`, optional): workspace root directory path.
-  - `fromRev` (`string`, optional): base git revision (commit hash, `HEAD`, `HEAD~1`, `staged`, or `EMPTY`).
-  - `toRev` (`string`, optional, default `working`): target git revision.
+  - `fromRev` (`string`, optional): base revision (commit hash, `HEAD`, `HEAD~1`, `staged`, `EMPTY`, or `snapshot:<id>`).
+  - `toRev` (`string`, optional, default `working`): target revision.
+  - `fromSession` (`string`, optional): prior rovancs session snapshot ID (from `Session:` in a prior report) or `"latest"` to diff strictly what changed since that session ended.
+  - `commentReplies` (`Record<string, string>`, optional): map from prior comment IDs (e.g. `{ "c1": "Tightened claim and kept citation" }`) to brief notes explaining how each prior comment was addressed.
   - `files` (`string[]`, optional): file paths to focus in the review.
   - `openBrowser` (`boolean`, optional, default `true`): whether to automatically open the browser.
+
+### Reviewing a single agent turn
+
+- **Do not rely on `fromRev: "HEAD"` in a dirty tree:** `HEAD` diffs against the last git commit, which bundles all earlier uncommitted edits together with your latest changes.
+- **Diff from the prior session snapshot:** after acting on a rovancs report, open the follow-up review with `fromSession: "<id>"` (the `Session:` ID printed in the prior report, or `"latest"`) and optional `commentReplies: { "c1": "..." }` keyed by the `[c1]`, `[c2]` tags from that report. The user sees strictly what changed since they clicked Send alongside their original comments and your replies.
+- **Dirty tree with no prior session:** if no prior rovancs session snapshot exists and the working tree already has uncommitted changes, ask the user whether to commit first rather than blindly diffing from `HEAD`.
+- **Embedded browser preview panels (e.g., T3 Code preview pane):** because MCP tools block until the session finishes, launch the CLI with `rovancs review ... --no-open` in the background when you need to capture the `http://127.0.0.1:<port>/?session=...` URL immediately for an embedded preview pane.
 
 ### CLI Fallback
 
@@ -46,9 +55,15 @@ rovancs edit paper.tex sections/methods.tex
 rovancs review --from HEAD~2
 ```
 
+```bash
+rovancs review --from-session latest --replies '{"c1":"Tightened opening sentence"}'
+```
+
 Common CLI flags:
 - `--from <rev>` / `--base <rev>` — base revision for review mode (`--base` is an alias for `--from`).
 - `--to <rev>` — target revision for review mode (default: `working`).
+- `--from-session <id|latest>` — diff from a prior rovancs session snapshot (review mode).
+- `--replies <json|@path>` — JSON object mapping prior comment IDs (`c1`, `c2`, ...) to brief agent replies.
 - `--cwd <dir>` — workspace root directory (inferred automatically if omitted).
 - `--no-open` — print the local URL without auto-opening a browser tab.
 - `--json` — print the full JSON `SessionResult` to stdout instead of Markdown.

@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { getDefaultConfigDir } from "./archive.js";
@@ -228,7 +229,9 @@ export async function readCustomThemeCss(
   const themePath = resolveThemePath(env);
   let handle: fs.FileHandle | undefined;
   try {
-    handle = await fs.open(themePath, "r");
+    const nonBlockFlag =
+      typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
+    handle = await fs.open(themePath, fsConstants.O_RDONLY | nonBlockFlag);
     const stat = await handle.stat();
     if (!stat.isFile()) {
       warnThemeOnce(themePath, "path is not a regular file");
@@ -241,16 +244,36 @@ export async function readCustomThemeCss(
       );
       return { path: themePath, exists: true, css: ERROR_FALLBACK_CSS };
     }
-    const buf = await handle.readFile();
-    if (buf.byteLength > MAX_THEME_CSS_BYTES) {
+    // Bounded read (cap + 1 byte) so a file growing after stat() cannot cause unbounded allocation
+    const maxRead = MAX_THEME_CSS_BYTES + 1;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(64 * 1024, maxRead));
+    while (totalBytes < maxRead) {
+      const remaining = maxRead - totalBytes;
+      const { bytesRead } = await handle.read(
+        chunkBuf,
+        0,
+        Math.min(chunkBuf.length, remaining),
+        null,
+      );
+      if (bytesRead === 0) break;
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+      totalBytes += bytesRead;
+    }
+    if (totalBytes > MAX_THEME_CSS_BYTES) {
       warnThemeOnce(
         themePath,
-        `file exceeds ${MAX_THEME_CSS_BYTES} bytes (${buf.byteLength} bytes)`,
+        `file exceeds ${MAX_THEME_CSS_BYTES} bytes (>${MAX_THEME_CSS_BYTES} bytes)`,
       );
       return { path: themePath, exists: true, css: ERROR_FALLBACK_CSS };
     }
     warnedThemePaths.delete(themePath);
-    return { path: themePath, exists: true, css: buf.toString("utf8") };
+    return {
+      path: themePath,
+      exists: true,
+      css: Buffer.concat(chunks, totalBytes).toString("utf8"),
+    };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT") {

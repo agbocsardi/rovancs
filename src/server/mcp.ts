@@ -236,7 +236,7 @@ export async function startMcpServer(): Promise<void> {
     {
       title: "Review diff in Rovancs",
       description:
-        "Open a diff review session over git commits or working tree changes where the user can anchor comments to diff lines and edit the current version. Blocks until the user finishes or cancels and returns a structured Markdown report.",
+        'Open a diff review session over git commits, working tree changes, or a prior rovancs session snapshot where the user can anchor comments to diff lines and edit the current version. Pass `fromSession` (a session ID printed as "Session:" in a prior report, or "latest") to diff strictly what changed since the prior session even in a dirty tree, and optional `commentReplies` (e.g. `{ "c1": "brief note" }`) to attach agent replies alongside the user\'s prior comments. Blocks until the user finishes or cancels and returns a structured Markdown report.',
       inputSchema: {
         workspace: z
           .string()
@@ -245,11 +245,25 @@ export async function startMcpServer(): Promise<void> {
         fromRev: z
           .string()
           .optional()
-          .describe("Starting git revision (commit hash, HEAD, HEAD~1, staged, or EMPTY)."),
+          .describe(
+            "Starting revision (commit hash, HEAD, HEAD~1, staged, EMPTY, or snapshot:<id>).",
+          ),
         toRev: z
           .string()
           .optional()
-          .describe("Target git revision (default: working)."),
+          .describe("Target revision (default: working)."),
+        fromSession: z
+          .string()
+          .optional()
+          .describe(
+            'Prior rovancs session snapshot ID (from "Session:" in a prior report) or "latest" to diff only changes since that session ended.',
+          ),
+        commentReplies: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe(
+            'Optional map from prior comment reference IDs (e.g. "c1", "c2") to brief agent notes explaining how each comment was addressed.',
+          ),
         files: z
           .array(z.string())
           .optional()
@@ -260,7 +274,18 @@ export async function startMcpServer(): Promise<void> {
           .describe("Whether to automatically open the browser (default: true)."),
       },
     },
-    async ({ workspace, fromRev, toRev, files, openBrowser }, extra) => {
+    async (
+      {
+        workspace,
+        fromRev,
+        toRev,
+        fromSession,
+        commentReplies,
+        files,
+        openBrowser,
+      },
+      extra,
+    ) => {
       try {
         const resolvedFiles = resolveInputFiles(workspace, files);
         const workspaceRoot = await inferWorkspaceRoot(workspace, resolvedFiles);
@@ -272,6 +297,8 @@ export async function startMcpServer(): Promise<void> {
             files: filteredFiles.length > 0 ? filteredFiles : undefined,
             fromRev,
             toRev,
+            fromSession,
+            commentReplies,
             openBrowser: openBrowser ?? true,
             onListening: (url) => {
               console.error(`[rovancs] review session listening at ${url}`);

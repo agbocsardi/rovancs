@@ -1483,6 +1483,10 @@ export interface GitProjectMetadata {
   isGitRepo: boolean;
   /** Canonical project root (shared across git worktrees when inside a git repo). */
   projectRoot: string;
+  /** Canonical path to git common dir (shared across worktrees), or null outside git. */
+  gitCommonDir: string | null;
+  /** Normalized workspace prefix inside the git worktree ("" at repo root, e.g. "sub/dir/"), or null outside git. */
+  gitPrefix: string | null;
   branch: string | null;
   head: string | null;
 }
@@ -1502,12 +1506,15 @@ export async function readGitProjectMetadata(
     return {
       isGitRepo: false,
       projectRoot: canonicalWorkspace,
+      gitCommonDir: null,
+      gitPrefix: null,
       branch: null,
       head: null,
     };
   }
 
   let projectRoot = canonicalWorkspace;
+  let gitCommonDir: string | null = null;
   const commonRes = await runGit(canonicalWorkspace, [
     "rev-parse",
     "--git-common-dir",
@@ -1518,17 +1525,23 @@ export async function readGitProjectMetadata(
       ? rawCommon
       : path.resolve(canonicalWorkspace, rawCommon);
     const realCommon = await fs.realpath(absCommon).catch(() => absCommon);
+    gitCommonDir = realCommon;
     projectRoot =
       path.basename(realCommon) === ".git"
         ? path.dirname(realCommon)
         : realCommon;
   }
 
-  const [branchRes, headRes] = await Promise.all([
+  const [prefixRes, branchRes, headRes] = await Promise.all([
+    runGit(canonicalWorkspace, ["rev-parse", "--show-prefix"]),
     runGit(canonicalWorkspace, ["symbolic-ref", "--short", "HEAD"]),
     runGit(canonicalWorkspace, ["rev-parse", "--verify", "HEAD"]),
   ]);
 
+  const gitPrefix =
+    prefixRes.exitCode === 0
+      ? prefixRes.stdout.replace(/\r?\n$/, "").replace(/\\/g, "/")
+      : "";
   const branch =
     branchRes.exitCode === 0 && branchRes.stdout.trim()
       ? branchRes.stdout.trim()
@@ -1541,6 +1554,8 @@ export async function readGitProjectMetadata(
   return {
     isGitRepo: true,
     projectRoot,
+    gitCommonDir,
+    gitPrefix,
     branch,
     head,
   };

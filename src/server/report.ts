@@ -12,6 +12,43 @@ export interface BuildReportInput {
   baselines: Map<string, string>;
   payload: FinishPayload;
   writtenPaths: Set<string>;
+  snapshotId?: string;
+}
+
+export interface NumberedComment {
+  refId: string;
+  comment: CommentItem;
+}
+
+/**
+ * Assigns deterministic sequential reference IDs (`c1`, `c2`, ...) to comments
+ * matching the grouped-by-file, line-sorted order rendered in the report.
+ */
+export function assignCommentRefIds(
+  comments: CommentItem[],
+): Array<{ refId: string; comment: CommentItem }> {
+  const byFile = new Map<string, CommentItem[]>();
+  for (const c of comments) {
+    const list = byFile.get(c.filePath) ?? [];
+    list.push(c);
+    byFile.set(c.filePath, list);
+  }
+
+  const numbered: Array<{ refId: string; comment: CommentItem }> = [];
+  let index = 0;
+  for (const items of byFile.values()) {
+    const sorted = [...items].sort((a, b) => {
+      if (a.anchor.startLine !== b.anchor.startLine) {
+        return a.anchor.startLine - b.anchor.startLine;
+      }
+      return (a.anchor.from ?? 0) - (b.anchor.from ?? 0);
+    });
+    for (const comment of sorted) {
+      index += 1;
+      numbered.push({ refId: `c${index}`, comment });
+    }
+  }
+  return numbered;
 }
 
 function countDiffChanges(
@@ -61,6 +98,10 @@ function formatLineRange(startLine: number, endLine: number): string {
 function formatRevisionBadge(revId: string): string {
   if (revId === "working" || revId === "staged" || revId === "EMPTY") {
     return revId;
+  }
+  if (revId.startsWith("snapshot:")) {
+    const snapId = revId.slice("snapshot:".length);
+    return `snapshot:${snapId.slice(0, 6)}`;
   }
   return revId.length > 10 ? revId.slice(0, 7) : revId;
 }
@@ -135,8 +176,10 @@ export function formatSessionReport(input: {
   generalNote?: string;
   editedFiles: FileDiffSummary[];
   comments: CommentItem[];
+  snapshotId?: string;
 }): string {
-  const { action, workspaceRoot, generalNote, editedFiles, comments } = input;
+  const { action, workspaceRoot, generalNote, editedFiles, comments, snapshotId } =
+    input;
   const lines: string[] = [];
 
   const statusLabel =
@@ -147,6 +190,14 @@ export function formatSessionReport(input: {
         : "Cancelled";
   lines.push(`# Rovancs Session ${statusLabel}`);
   lines.push(`Workspace: ${formatInlineCode(workspaceRoot)}`);
+  if (snapshotId && action !== "cancel") {
+    lines.push(`- **Session:** ${formatInlineCode(snapshotId)}`);
+    if (action === "finish") {
+      lines.push(
+        `- **Follow-up review:** pass \`fromSession: "${snapshotId}"\` to \`rovancs_review\` (or \`--from-session ${snapshotId}\`) to diff only your next-turn edits`,
+      );
+    }
+  }
 
   if (action === "save_only") {
     lines.push("");
@@ -196,27 +247,21 @@ export function formatSessionReport(input: {
   if (comments.length === 0) {
     lines.push("_No anchored comments._");
   } else {
-    const byFile = new Map<string, CommentItem[]>();
-    for (const c of comments) {
-      const list = byFile.get(c.filePath) ?? [];
-      list.push(c);
-      byFile.set(c.filePath, list);
+    const numbered = assignCommentRefIds(comments);
+    const byFile = new Map<string, Array<{ refId: string; comment: CommentItem }>>();
+    for (const entry of numbered) {
+      const list = byFile.get(entry.comment.filePath) ?? [];
+      list.push(entry);
+      byFile.set(entry.comment.filePath, list);
     }
 
     for (const [filePath, items] of byFile.entries()) {
-      const sorted = [...items].sort((a, b) => {
-        if (a.anchor.startLine !== b.anchor.startLine) {
-          return a.anchor.startLine - b.anchor.startLine;
-        }
-        return (a.anchor.from ?? 0) - (b.anchor.from ?? 0);
-      });
-
       lines.push("");
       lines.push(`### ${formatInlineCode(filePath)}`);
 
-      for (const item of sorted) {
+      for (const { refId, comment: item } of items) {
         const meta = formatAnchorMeta(item);
-        lines.push(`- **${meta}**`);
+        lines.push(`- **[${refId}]** ${formatInlineCode(meta)}`);
         const quote = item.anchor.quote.trimEnd();
         const ctxBefore = item.anchor.contextBefore?.trim();
         const ctxAfter = item.anchor.contextAfter?.trim();
@@ -244,7 +289,7 @@ export function formatSessionReport(input: {
 }
 
 export function buildSessionResult(input: BuildReportInput): SessionResult {
-  const { workspaceRoot, baselines, payload, writtenPaths } = input;
+  const { workspaceRoot, baselines, payload, writtenPaths, snapshotId } = input;
   const editedFiles: FileDiffSummary[] = [];
 
   for (const edit of payload.edits) {
@@ -273,6 +318,7 @@ export function buildSessionResult(input: BuildReportInput): SessionResult {
     generalNote: trimmedNote,
     editedFiles,
     comments: payload.comments,
+    snapshotId,
   });
 
   return {
@@ -282,5 +328,6 @@ export function buildSessionResult(input: BuildReportInput): SessionResult {
     editedFiles,
     comments: payload.comments,
     formattedReport,
+    ...(snapshotId ? { snapshotId } : {}),
   };
 }

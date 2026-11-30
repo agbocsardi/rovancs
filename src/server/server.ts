@@ -10,6 +10,7 @@ import type {
   DocumentState,
   FileChangeStatus,
   FinishPayload,
+  PriorSessionContext,
   RevisionDiffSummary,
   SessionInitPayload,
   SessionMode,
@@ -24,13 +25,26 @@ import {
   WORKING_REV,
   createHistoryProvider,
   normalizeRelPath,
+  readGitProjectMetadata,
   resolveLexicalRelPath,
   resolveSafePath,
   type FileReadResult,
   type HistoryProvider,
 } from "./history.js";
-import { archiveSession } from "./archive.js";
+import {
+  archiveSession,
+  readRovancsConfig,
+  resolveArchiveEnabled,
+} from "./archive.js";
 import { buildSessionResult } from "./report.js";
+import {
+  buildPriorSessionContext,
+  isSnapshotRev,
+  loadSessionSnapshot,
+  parseSnapshotId,
+  saveSessionSnapshot,
+  wrapHistoryWithSnapshot,
+} from "./snapshots.js";
 import { readCustomThemeCss } from "./theme.js";
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024; // 20 MB
@@ -98,6 +112,8 @@ export interface SessionOptions {
   files?: string[];
   fromRev?: string;
   toRev?: string;
+  fromSession?: string;
+  commentReplies?: Record<string, string>;
   port?: number;
   openBrowser?: boolean;
   noWrite?: boolean;
@@ -513,13 +529,82 @@ export async function startSessionServer(
   options: SessionOptions,
 ): Promise<RunningSessionServer> {
   const workspaceRoot = await fs.realpath(options.workspaceRoot);
-  const history = await createHistoryProvider(workspaceRoot);
+  const baseHistory = await createHistoryProvider(workspaceRoot);
+  let history: HistoryProvider = baseHistory;
+  let priorSession: PriorSessionContext | undefined;
+
+  const trimmedFromRev = options.fromRev?.trim() || undefined;
+  const trimmedToRev = options.toRev?.trim() || undefined;
+  const rawFromSession = options.fromSession?.trim() || undefined;
+
+  const sessionFromOption = rawFromSession
+    ? isSnapshotRev(rawFromSession)
+      ? parseSnapshotId(rawFromSession)
+      : rawFromSession
+    : null;
+  const sessionFromFromRev =
+    trimmedFromRev && isSnapshotRev(trimmedFromRev)
+      ? parseSnapshotId(trimmedFromRev)
+      : null;
+  const sessionFromToRev =
+    trimmedToRev && isSnapshotRev(trimmedToRev)
+      ? parseSnapshotId(trimmedToRev)
+      : null;
+
+  // Reject conflicting base inputs when --from-session is paired with a different --from revision
+  if (sessionFromOption && trimmedFromRev && !sessionFromFromRev) {
+    throw new InvalidRevisionError(
+      `Cannot combine --from-session (${sessionFromOption}) with a different --from revision (${trimmedFromRev})`,
+    );
+  }
+
+  // Reject conflicting snapshot IDs across --from-session / --from / --to upfront
+  const requestedIds = [
+    sessionFromOption,
+    sessionFromFromRev,
+    sessionFromToRev,
+  ].filter((v): v is string => v !== null);
+  const uniqueRequestedIds = Array.from(new Set(requestedIds));
+  if (uniqueRequestedIds.length > 1) {
+    throw new InvalidRevisionError(
+      `Cannot compare two different session snapshots in one range: ${uniqueRequestedIds.join(" vs ")}`,
+    );
+  }
+  const requestedSessionId = uniqueRequestedIds[0] ?? null;
+
+  if (requestedSessionId) {
+    const gitMeta = await readGitProjectMetadata(workspaceRoot);
+    const snapshot = await loadSessionSnapshot(
+      requestedSessionId,
+      workspaceRoot,
+      gitMeta.gitCommonDir,
+      gitMeta.gitPrefix,
+    );
+    history = wrapHistoryWithSnapshot(baseHistory, snapshot, {
+      allowLatestAlias: requestedSessionId === "latest",
+    });
+    priorSession = buildPriorSessionContext(snapshot, options.commentReplies);
+  }
+
+  // Only default fromRev to the snapshot when --from-session (or fromRev) selected it,
+  // never when the snapshot came solely from --to (which would collapse to an empty range).
+  const snapshotCameOnlyFromToRev =
+    !sessionFromOption && !sessionFromFromRev && Boolean(sessionFromToRev);
+  const effectiveFromRev =
+    trimmedFromRev ??
+    (priorSession && !snapshotCameOnlyFromToRev
+      ? priorSession.snapshotRev
+      : undefined);
+  const effectiveToRev =
+    trimmedToRev ??
+    (priorSession && !snapshotCameOnlyFromToRev ? WORKING_REV : undefined);
+
   // Resolve revisions before binding/opening the browser so bad --from/--to fail fast.
   const defaults = await determineDefaultRevisions(
     history,
     options.mode,
-    options.fromRev,
-    options.toRev,
+    effectiveFromRev,
+    effectiveToRev,
   );
   const webDir = await resolveExistingWebDir();
   const sessionId = crypto.randomUUID();
@@ -741,6 +826,7 @@ export async function startSessionServer(
           revisions,
           defaultFromRev: defaults.defaultFromRev,
           defaultToRev: defaults.defaultToRev,
+          ...(priorSession ? { priorSession } : {}),
         };
 
         sendJson(res, 200, payload);
@@ -792,8 +878,9 @@ export async function startSessionServer(
       }
 
       if (method === "GET" && pathname === "/api/revisions/diff") {
-        const fromRev = reqUrl.searchParams.get("from") || "HEAD";
-        const toRev = reqUrl.searchParams.get("to") || WORKING_REV;
+        const fromRev =
+          reqUrl.searchParams.get("from") || defaults.defaultFromRev;
+        const toRev = reqUrl.searchParams.get("to") || defaults.defaultToRev;
         const files = await history.listChangedFiles(fromRev, toRev);
         const payload: RevisionDiffSummary = {
           fromRev,
@@ -810,23 +897,57 @@ export async function startSessionServer(
           sendError(res, 400, "Missing required query parameter: path");
           return;
         }
-        const fromRev = reqUrl.searchParams.get("from") || "HEAD";
-        const toRev = reqUrl.searchParams.get("to") || WORKING_REV;
+        const fromRev =
+          reqUrl.searchParams.get("from") || defaults.defaultFromRev;
+        const toRev = reqUrl.searchParams.get("to") || defaults.defaultToRev;
+        const lexicalRelPath = resolveLexicalRelPath(rawPath);
         const usesWorking = fromRev === WORKING_REV || toRev === WORKING_REV;
-        const safe = usesWorking
-          ? await resolveSafePath(workspaceRoot, rawPath)
-          : { relPath: resolveLexicalRelPath(rawPath), absPath: "" };
+        const usesSnapshot = isSnapshotRev(fromRev) || isSnapshotRev(toRev);
 
-        const changed = await history.listChangedFiles(fromRev, toRev);
-        const listed =
-          changed.find((c) => c.path === safe.relPath) ??
-          changed.find((c) => c.path === resolveLexicalRelPath(rawPath));
-        const targetRelPath = listed?.path ?? safe.relPath;
-        const oldReadPath = listed?.oldPath ?? targetRelPath;
+        // Validate the working-tree side separately without rewriting historical lexical paths
+        let workingSafeRel: string | null = null;
+        if (usesWorking) {
+          try {
+            const safe = await resolveSafePath(workspaceRoot, rawPath);
+            workingSafeRel = safe.relPath;
+          } catch (err) {
+            if (!(err instanceof UnsafePathError) || !usesSnapshot) {
+              throw err;
+            }
+            // Out-of-workspace working symlink compared against a snapshot: treat working side as missing
+            workingSafeRel = null;
+          }
+        }
+
+        // Snapshot diffs never synthesize rename oldPaths, so skip scanning all files on every single-file diff click.
+        let resolvedListed: TreeFileEntry | undefined;
+        if (!usesSnapshot) {
+          const changed = await history.listChangedFiles(fromRev, toRev);
+          resolvedListed =
+            changed.find((c) => c.path === lexicalRelPath) ??
+            (workingSafeRel
+              ? changed.find((c) => c.path === workingSafeRel)
+              : undefined);
+        }
+        const targetRelPath = resolvedListed?.path ?? lexicalRelPath;
+        const oldReadPath = resolvedListed?.oldPath ?? targetRelPath;
+
+        const readSide = async (
+          relPath: string,
+          rev: string,
+        ): Promise<FileReadResult> => {
+          if (rev === WORKING_REV) {
+            if (!workingSafeRel) {
+              return { kind: "missing" };
+            }
+            return history.readFileStatusAtRevision(workingSafeRel, rev);
+          }
+          return history.readFileStatusAtRevision(relPath, rev);
+        };
 
         const [oldResult, newResult] = await Promise.all([
-          history.readFileStatusAtRevision(oldReadPath, fromRev),
-          history.readFileStatusAtRevision(targetRelPath, toRev),
+          readSide(oldReadPath, fromRev),
+          readSide(targetRelPath, toRev),
         ]);
 
         const isBinary =
@@ -837,19 +958,45 @@ export async function startSessionServer(
           !isBinary && newResult.kind === "text" ? newResult.content : null;
 
         // Seed working-tree baseline when viewing a non-binary working revision
-        if (!isBinary && usesWorking && !baselines.has(safe.relPath)) {
+        if (
+          !isBinary &&
+          usesWorking &&
+          workingSafeRel &&
+          !baselines.has(workingSafeRel)
+        ) {
           if (toRev === WORKING_REV) {
-            recordBaselineFromRead(safe.relPath, newResult);
-          } else if (fromRev === WORKING_REV && oldReadPath === safe.relPath) {
-            recordBaselineFromRead(safe.relPath, oldResult);
+            recordBaselineFromRead(workingSafeRel, newResult);
+          } else if (fromRev === WORKING_REV && oldReadPath === targetRelPath) {
+            recordBaselineFromRead(workingSafeRel, oldResult);
           }
         }
 
-        const status = inferDiffStatus(oldContent, newContent, listed?.status);
+        let status: FileChangeStatus;
+        if (isBinary) {
+          const oldAbsent =
+            oldResult.kind === "missing" || oldResult.kind === "directory";
+          const newAbsent =
+            newResult.kind === "missing" || newResult.kind === "directory";
+          if (resolvedListed?.status) {
+            status = resolvedListed.status;
+          } else if (oldAbsent && !newAbsent) {
+            status = "added";
+          } else if (!oldAbsent && newAbsent) {
+            status = "deleted";
+          } else {
+            status = "modified";
+          }
+        } else {
+          status = inferDiffStatus(
+            oldContent,
+            newContent,
+            resolvedListed?.status,
+          );
+        }
 
         const payload: DiffFileResponse = {
           path: targetRelPath,
-          ...(listed?.oldPath ? { oldPath: listed.oldPath } : {}),
+          ...(resolvedListed?.oldPath ? { oldPath: resolvedListed.oldPath } : {}),
           fromRev,
           toRev,
           oldContent,
@@ -1053,11 +1200,44 @@ export async function startSessionServer(
             comments: normalizedComments,
           };
 
+          const archiveConfig = await readRovancsConfig();
+          const retentionEnabled = resolveArchiveEnabled(
+            archiveConfig,
+            options.noArchive ? false : undefined,
+          ).enabled;
+
+          let snapshotId: string | undefined;
+          if (action !== "cancel" && !options.noWrite && retentionEnabled) {
+            try {
+              const savedSnapshot = await saveSessionSnapshot({
+                workspaceRoot,
+                history: baseHistory,
+                editedFiles: Array.from(
+                  new Set([
+                    ...writtenPaths,
+                    ...normalizedEdits.map((edit) => edit.path),
+                  ]),
+                ),
+                targetFiles,
+                comments: normalizedComments,
+                generalNote: parsed.data.generalNote,
+              });
+              snapshotId = savedSnapshot.id;
+            } catch (snapErr) {
+              const msg =
+                snapErr instanceof Error ? snapErr.message : String(snapErr);
+              console.error(
+                `rovancs warning: failed to save session snapshot: ${msg}`,
+              );
+            }
+          }
+
           const result = buildSessionResult({
             workspaceRoot,
             baselines,
             payload: normalizedPayload,
             writtenPaths,
+            snapshotId,
           });
 
           if (action === "finish" || action === "save_only") {
