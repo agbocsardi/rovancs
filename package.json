@@ -1,6 +1,6 @@
 {
   "name": "rovancs",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Lightweight browser workspace for collaborating with coding agents on plain-text files and commit history",
   "license": "MIT",
   "author": "A.G. Bocsardi <bocsardi.gergely@gmail.com>",
