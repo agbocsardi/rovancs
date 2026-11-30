@@ -139,7 +139,7 @@ export function HelpOverlay({ onClose }: HelpOverlayProps) {
                 <dt>
                   <kbd className="tx-kbd">⌘↵</kbd>
                 </dt>
-                <dd>Send to agent</dd>
+                <dd>Submit comment</dd>
               </div>
               <div className="tx-help-shortcut">
                 <dt>

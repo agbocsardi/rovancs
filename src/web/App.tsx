@@ -207,6 +207,8 @@ export function App() {
   const [hasSavedToDisk, setHasSavedToDisk] = useState(false);
   const [saveSeq, setSaveSeq] = useState(0);
   const [submittingAction, setSubmittingAction] = useState<SessionFinishAction | null>(null);
+  const [confirmingSend, setConfirmingSend] = useState(false);
+  const sendBtnRef = useRef<HTMLButtonElement | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [sessionResult, setSessionResult] = useState<SessionResult | null>(null);
   const savedToastTimerRef = useRef<number | null>(null);
@@ -325,6 +327,26 @@ export function App() {
     window.addEventListener("resize", updatePosition);
     return () => window.removeEventListener("resize", updatePosition);
   }, [appearanceOpen]);
+
+  // Auto-reset two-step Send confirmation after 4s or on outside click
+  useEffect(() => {
+    if (!confirmingSend) return;
+    const timer = window.setTimeout(() => {
+      setConfirmingSend(false);
+    }, 4000);
+    const onPointerDown = (e: PointerEvent) => {
+      const btn = sendBtnRef.current;
+      if (btn && e.target instanceof Node && btn.contains(e.target)) {
+        return;
+      }
+      setConfirmingSend(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [confirmingSend]);
 
   // Close Appearance popover on outside click
   useEffect(() => {
@@ -1175,31 +1197,13 @@ export function App() {
     [submitting, saving, sessionResult, session?.noWrite, hasSavedToDisk, comments, generalNote, autoClose, toWireContent],
   );
 
-  // Global keyboard shortcuts: Cmd+S, Cmd+Enter, ? (help), Esc (dismiss overlays/drawers)
+  // Global keyboard shortcuts: Cmd+S, ? (help), Esc (dismiss overlays/drawers)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
         if (helpOpen) return;
         void handleSaveToDisk();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        if (helpOpen) {
-          e.preventDefault();
-          return;
-        }
-        const target = e.target as HTMLElement | null;
-        if (
-          target &&
-          (target.tagName === "TEXTAREA" ||
-            target.tagName === "INPUT" ||
-            target.closest(".cm-editor") != null)
-        ) {
-          return;
-        }
-        e.preventDefault();
-        void handleFinish("finish");
         return;
       }
       if (
@@ -1247,6 +1251,12 @@ export function App() {
         e.stopPropagation();
         setAppearanceOpen(false);
         appearanceBtnRef.current?.focus();
+        return;
+      }
+      if (confirmingSend && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmingSend(false);
       }
     };
     window.addEventListener("keydown", onCaptureKeyDown, true);
@@ -1257,11 +1267,11 @@ export function App() {
     };
   }, [
     handleSaveToDisk,
-    handleFinish,
     session,
     sessionResult,
     helpOpen,
     appearanceOpen,
+    confirmingSend,
     isOverlayMode,
     sidebarCollapsed,
     rightCollapsed,
@@ -1611,17 +1621,31 @@ export function App() {
             </button>
           )}
           <button
+            ref={sendBtnRef}
             type="button"
-            className="tx-btn tx-btn-primary"
+            className={`tx-btn tx-btn-primary ${confirmingSend ? "tx-btn-confirming" : ""}`}
             disabled={submitting || saving}
-            onClick={() => void handleFinish("finish")}
+            onClick={() => {
+              if (!confirmingSend) {
+                setConfirmingSend(true);
+                return;
+              }
+              setConfirmingSend(false);
+              void handleFinish("finish");
+            }}
             title={
-              session.noWrite
-                ? "Send diffs and annotations to the agent without writing files to disk (⌘↵)"
-                : "Save edits to disk and send diffs + annotations to the agent (⌘↵)"
+              confirmingSend
+                ? "Click again to send to the agent (Esc or click away to cancel)"
+                : session.noWrite
+                  ? "Send diffs and annotations to the agent without writing files to disk (requires second click to confirm)"
+                  : "Save edits to disk and send diffs + annotations to the agent (requires second click to confirm)"
             }
           >
-            {submittingAction === "finish" ? "Sending…" : "Send"}
+            {submittingAction === "finish"
+              ? "Sending…"
+              : confirmingSend
+                ? "Confirm?"
+                : "Send"}
           </button>
           {rightCollapsed && (
             <button

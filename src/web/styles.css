@@ -352,6 +352,16 @@ body,
   background: var(--tx-accent-hover);
 }
 
+.tx-btn-confirming {
+  background: var(--tx-warning);
+  color: #1c1610;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tx-warning) 35%, transparent);
+}
+
+.tx-btn-confirming:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tx-warning) 88%, #000);
+}
+
 .tx-btn-secondary {
   background: var(--tx-bg-elevated);
   color: var(--tx-fg-strong);
