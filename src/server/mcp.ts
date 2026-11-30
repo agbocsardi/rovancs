@@ -153,7 +153,7 @@ async function readPackageVersion(): Promise<string> {
   } catch {
     // fallback
   }
-  return "0.1.2";
+  return "0.2.0";
 }
 
 export async function startMcpServer(): Promise<void> {

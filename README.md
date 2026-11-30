@@ -133,6 +133,23 @@ rovancs install-skill
 npx skills add agbocsardi/rovancs --skill rovancs
 ```
 
+## Session Archive
+
+Every completed session (`Save & Send to Agent` or `Save & Done`; `Cancel` and empty sessions are dropped) is appended locally as a compact JSONL record containing hunk-level diffs with surrounding context, anchored comments, and general notes — grouped by project (git worktrees share their parent repo's folder):
+
+- **macOS / Linux:** `~/.local/share/rovancs/archive/<project>/sessions.jsonl` (respects `$XDG_DATA_HOME`)
+- **Windows:** `%LOCALAPPDATA%\rovancs\archive\<project>\sessions.jsonl`
+- **Override / opt-out:** set `ROVANCS_ARCHIVE_DIR`, pass `--no-archive` per session, set `ROVANCS_ARCHIVE=0`, or run `rovancs archive disable`
+
+Use the archive to mine recurring corrections into better `AGENTS.md` / skill rules, or export preference pairs (`rejected` → `chosen`) for evaluation and fine-tuning:
+
+```bash
+rovancs archive status
+rovancs archive list --since 30d
+rovancs archive digest --ext .tex --since 30d       # Markdown digest for rule distillation
+rovancs archive export --format pairs > pairs.jsonl # Flattened JSONL edit/comment pairs
+```
+
 ## License
 
 MIT

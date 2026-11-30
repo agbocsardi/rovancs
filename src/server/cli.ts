@@ -4,6 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SessionMode } from "../shared/types.js";
+import {
+  extractTrainingPairs,
+  formatArchiveDigest,
+  formatArchiveList,
+  formatArchiveStatus,
+  getArchiveStatus,
+  loadArchiveSessions,
+  parseSinceDuration,
+  readRovancsConfig,
+  resolveArchiveRoot,
+  writeRovancsConfig,
+} from "./archive.js";
 import { detectGitTopLevel } from "./history.js";
 import { startMcpServer } from "./mcp.js";
 import { startSessionServer } from "./server.js";
@@ -30,6 +42,7 @@ interface ParsedCli {
   openBrowser: boolean;
   json: boolean;
   noWrite: boolean;
+  noArchive: boolean;
 }
 
 const HELP_TEXT = `rovancs — collaborative browser editor & diff reviewer for plain-text files
@@ -38,6 +51,7 @@ Usage:
   rovancs [files...]                Open files in edit mode
   rovancs edit [files...]           Open files in edit mode
   rovancs review [files...]         Open diff review mode
+  rovancs archive <subcommand>      Inspect, digest, or export archived sessions
   rovancs setup [options]           Install skill + configure MCP for detected agents
   rovancs mcp                       Start the MCP stdio server
   rovancs install-skill [options]   Install the bundled agent skill only
@@ -50,9 +64,18 @@ Options:
   --port <n>          Port to listen on (default: ephemeral)
   --no-open           Do not automatically open the browser
   --no-write          Do not write edits to disk on finish
+  --no-archive        Do not archive this session
   --json              Print full JSON SessionResult to stdout
   -h, --help          Show this help message
   -v, --version       Show version
+
+Archive subcommands (run 'rovancs archive --help' for all options):
+  rovancs archive status            Show archive location, state, and counts
+  rovancs archive path              Print archive root directory
+  rovancs archive enable | disable  Toggle automatic local session archiving
+  rovancs archive list              List recent archived sessions
+  rovancs archive digest            Markdown digest of edits & comments for rule mining
+  rovancs archive export            Export JSONL sessions or flattened edit/comment pairs
 
 Setup & install-skill options:
   --pi                Configure Pi MCP (~/.pi/agent/mcp.json)
@@ -60,6 +83,27 @@ Setup & install-skill options:
   --cursor            Configure Cursor MCP (~/.cursor/mcp.json)
   --dest <dir>        Parent directory for skill install (<dir>/rovancs)
   --project           Install skill into <cwd>/.agents/skills/rovancs
+`;
+
+const ARCHIVE_HELP_TEXT = `rovancs archive — inspect, digest, and export local session history
+
+Usage:
+  rovancs archive status
+  rovancs archive path
+  rovancs archive enable
+  rovancs archive disable
+  rovancs archive list [filters]
+  rovancs archive digest [filters]
+  rovancs archive export [--format jsonl|pairs] [filters]
+
+Filters:
+  --project <slug|.>    Filter to one project slug, name, or '.' for current workspace
+  --ext <.tex,.md>      Filter to file extension(s) (repeatable or comma-separated)
+  --since <dur|date>    Only sessions since e.g. 7d, 24h, 4w, or 2026-11-01
+  --action <kind>       Filter by action: finish | save_only
+  --limit <n>           Maximum number of most-recent sessions (default: 30 for list/digest)
+  --format <fmt>        Export format: jsonl (default) | pairs
+  -h, --help            Show this help message
 `;
 
 async function readPackageVersion(): Promise<string> {
@@ -77,7 +121,7 @@ async function readPackageVersion(): Promise<string> {
       // try next
     }
   }
-  return "0.1.2";
+  return "0.2.0";
 }
 
 function parseArgs(argv: string[]): ParsedCli {
@@ -97,6 +141,7 @@ function parseArgs(argv: string[]): ParsedCli {
   let openBrowser = true;
   let json = false;
   let noWrite = false;
+  let noArchive = false;
 
   const takeValue = (flag: string, idx: number): string => {
     const val = args[idx + 1];
@@ -119,6 +164,7 @@ function parseArgs(argv: string[]): ParsedCli {
         openBrowser: false,
         json: false,
         noWrite: false,
+        noArchive: false,
       };
     }
     if (arg === "-v" || arg === "--version") {
@@ -132,6 +178,7 @@ function parseArgs(argv: string[]): ParsedCli {
         openBrowser: false,
         json: false,
         noWrite: false,
+        noArchive: false,
       };
     }
 
@@ -228,6 +275,10 @@ function parseArgs(argv: string[]): ParsedCli {
       noWrite = true;
       continue;
     }
+    if (arg === "--no-archive") {
+      noArchive = true;
+      continue;
+    }
     if (arg === "--json") {
       json = true;
       continue;
@@ -270,7 +321,196 @@ function parseArgs(argv: string[]): ParsedCli {
     openBrowser,
     json,
     noWrite,
+    noArchive,
   };
+}
+
+async function runArchiveCommand(argv: string[]): Promise<void> {
+  if (argv.length === 0 || argv.includes("-h") || argv.includes("--help")) {
+    process.stdout.write(ARCHIVE_HELP_TEXT);
+    return;
+  }
+
+  const subcommand = argv[0]!;
+  const rest = argv.slice(1);
+
+  let project: string | undefined;
+  const extensions: string[] = [];
+  let sinceRaw: string | undefined;
+  let action: "finish" | "save_only" | undefined;
+  let limit: number | undefined;
+  let format: "jsonl" | "pairs" = "jsonl";
+
+  const takeValue = (flag: string, idx: number): string => {
+    const val = rest[idx + 1];
+    if (val === undefined || val.startsWith("-")) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return val;
+  };
+
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i]!;
+    if (arg === "--project") {
+      project = takeValue(arg, i);
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--project=")) {
+      project = arg.slice("--project=".length);
+      continue;
+    }
+    if (arg === "--ext") {
+      const val = takeValue(arg, i);
+      extensions.push(...val.split(","));
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--ext=")) {
+      extensions.push(...arg.slice("--ext=".length).split(","));
+      continue;
+    }
+    if (arg === "--since") {
+      sinceRaw = takeValue(arg, i);
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--since=")) {
+      sinceRaw = arg.slice("--since=".length);
+      continue;
+    }
+    if (arg === "--action") {
+      const val = takeValue(arg, i);
+      if (val !== "finish" && val !== "save_only") {
+        throw new Error(`Invalid --action "${val}". Expected "finish" or "save_only".`);
+      }
+      action = val;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--action=")) {
+      const val = arg.slice("--action=".length);
+      if (val !== "finish" && val !== "save_only") {
+        throw new Error(`Invalid --action "${val}". Expected "finish" or "save_only".`);
+      }
+      action = val;
+      continue;
+    }
+    if (arg === "--limit") {
+      const rawLimit = takeValue(arg, i);
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+        throw new Error(`Invalid --limit value: ${rawLimit}`);
+      }
+      limit = parsedLimit;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--limit=")) {
+      const rawLimit = arg.slice("--limit=".length);
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+        throw new Error(`Invalid --limit value: ${rawLimit}`);
+      }
+      limit = parsedLimit;
+      continue;
+    }
+    if (arg === "--format") {
+      const val = takeValue(arg, i);
+      if (val !== "jsonl" && val !== "pairs") {
+        throw new Error(`Invalid --format "${val}". Expected "jsonl" or "pairs".`);
+      }
+      format = val;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--format=")) {
+      const val = arg.slice("--format=".length);
+      if (val !== "jsonl" && val !== "pairs") {
+        throw new Error(`Invalid --format "${val}". Expected "jsonl" or "pairs".`);
+      }
+      format = val;
+      continue;
+    }
+    throw new Error(`Unknown archive option: ${arg}`);
+  }
+
+  if (subcommand === "status") {
+    const status = await getArchiveStatus();
+    process.stdout.write(formatArchiveStatus(status));
+    return;
+  }
+
+  if (subcommand === "path") {
+    const config = await readRovancsConfig();
+    process.stdout.write(`${resolveArchiveRoot(config)}\n`);
+    return;
+  }
+
+  if (subcommand === "enable" || subcommand === "disable") {
+    const config = await readRovancsConfig();
+    const enabled = subcommand === "enable";
+    await writeRovancsConfig({
+      ...config,
+      archive: { ...config.archive, enabled },
+    });
+    const archiveRoot = resolveArchiveRoot(config);
+    process.stdout.write(
+      `Session archive ${enabled ? "enabled" : "disabled"} (${archiveRoot})\n`,
+    );
+    return;
+  }
+
+  const since = sinceRaw ? parseSinceDuration(sinceRaw) : undefined;
+
+  if (subcommand === "list") {
+    const sessions = await loadArchiveSessions({
+      project,
+      extensions,
+      since,
+      action,
+      limit: limit ?? 30,
+    });
+    process.stdout.write(formatArchiveList(sessions));
+    return;
+  }
+
+  if (subcommand === "digest") {
+    const sessions = await loadArchiveSessions({
+      project,
+      extensions,
+      since,
+      action,
+      limit: limit ?? 30,
+    });
+    process.stdout.write(formatArchiveDigest(sessions));
+    return;
+  }
+
+  if (subcommand === "export") {
+    const sessions = await loadArchiveSessions({
+      project,
+      extensions,
+      since,
+      action,
+      limit,
+    });
+    if (format === "pairs") {
+      const pairs = extractTrainingPairs(sessions);
+      for (const rec of pairs) {
+        process.stdout.write(`${JSON.stringify(rec)}\n`);
+      }
+    } else {
+      for (const rec of [...sessions].reverse()) {
+        process.stdout.write(`${JSON.stringify(rec)}\n`);
+      }
+    }
+    return;
+  }
+
+  throw new Error(
+    `Unknown archive subcommand "${subcommand}". Run 'rovancs archive --help' for usage.`,
+  );
 }
 
 async function resolveBundledSkillDir(): Promise<string> {
@@ -491,7 +731,13 @@ async function filterTargetFiles(
 }
 
 async function main(): Promise<void> {
-  const parsed = parseArgs(process.argv.slice(2));
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === "archive") {
+    await runArchiveCommand(rawArgs.slice(1));
+    return;
+  }
+
+  const parsed = parseArgs(rawArgs);
 
   if (parsed.command === "help") {
     process.stdout.write(HELP_TEXT);
@@ -534,6 +780,7 @@ async function main(): Promise<void> {
     port: parsed.port,
     openBrowser: parsed.openBrowser,
     noWrite: parsed.noWrite,
+    noArchive: parsed.noArchive,
     onListening: (url) => {
       console.error(`rovancs listening on ${url}`);
     },

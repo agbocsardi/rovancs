@@ -95,3 +95,11 @@ Each comment is grouped by file and includes location metadata, a quoted passage
 ### `## General Note`
 
 - Treat the general note as session-wide guidance (tone, scope, priorities, or constraints) that applies across all follow-up edits and responses.
+
+## 4. Mining Past Sessions (`rovancs archive`)
+
+`rovancs` automatically archives completed sessions (`finish` and `save_only`; `cancel` is dropped) as per-project JSONL files containing hunk-level edits with surrounding context and anchored comments. When the user asks to derive writing rules, update `AGENTS.md` / skills, or review recurring edit patterns:
+
+- Run `rovancs archive digest [--project <slug|.>] [--ext <.tex,.md>] [--since <30d>] [--limit <30>]` to inspect a compact Markdown digest of past human edits and critiques.
+- Run `rovancs archive export --format pairs` to emit flattened JSONL edit (`rejected` → `chosen`) and comment records for analysis or fine-tuning.
+

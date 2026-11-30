@@ -1478,3 +1478,70 @@ export async function detectGitTopLevel(
   }
   return null;
 }
+
+export interface GitProjectMetadata {
+  isGitRepo: boolean;
+  /** Canonical project root (shared across git worktrees when inside a git repo). */
+  projectRoot: string;
+  branch: string | null;
+  head: string | null;
+}
+
+export async function readGitProjectMetadata(
+  workspaceRoot: string,
+): Promise<GitProjectMetadata> {
+  const canonicalWorkspace = await fs
+    .realpath(workspaceRoot)
+    .catch(() => path.resolve(workspaceRoot));
+
+  const insideRes = await runGit(canonicalWorkspace, [
+    "rev-parse",
+    "--is-inside-work-tree",
+  ]);
+  if (insideRes.exitCode !== 0 || insideRes.stdout.trim() !== "true") {
+    return {
+      isGitRepo: false,
+      projectRoot: canonicalWorkspace,
+      branch: null,
+      head: null,
+    };
+  }
+
+  let projectRoot = canonicalWorkspace;
+  const commonRes = await runGit(canonicalWorkspace, [
+    "rev-parse",
+    "--git-common-dir",
+  ]);
+  if (commonRes.exitCode === 0 && commonRes.stdout.trim()) {
+    const rawCommon = commonRes.stdout.trim();
+    const absCommon = path.isAbsolute(rawCommon)
+      ? rawCommon
+      : path.resolve(canonicalWorkspace, rawCommon);
+    const realCommon = await fs.realpath(absCommon).catch(() => absCommon);
+    projectRoot =
+      path.basename(realCommon) === ".git"
+        ? path.dirname(realCommon)
+        : realCommon;
+  }
+
+  const [branchRes, headRes] = await Promise.all([
+    runGit(canonicalWorkspace, ["symbolic-ref", "--short", "HEAD"]),
+    runGit(canonicalWorkspace, ["rev-parse", "--verify", "HEAD"]),
+  ]);
+
+  const branch =
+    branchRes.exitCode === 0 && branchRes.stdout.trim()
+      ? branchRes.stdout.trim()
+      : null;
+  const head =
+    headRes.exitCode === 0 && headRes.stdout.trim()
+      ? headRes.stdout.trim()
+      : null;
+
+  return {
+    isGitRepo: true,
+    projectRoot,
+    branch,
+    head,
+  };
+}

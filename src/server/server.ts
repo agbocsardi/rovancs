@@ -29,6 +29,7 @@ import {
   type FileReadResult,
   type HistoryProvider,
 } from "./history.js";
+import { archiveSession } from "./archive.js";
 import { buildSessionResult } from "./report.js";
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024; // 20 MB
@@ -99,6 +100,7 @@ export interface SessionOptions {
   port?: number;
   openBrowser?: boolean;
   noWrite?: boolean;
+  noArchive?: boolean;
   onListening?: (url: string) => void;
 }
 
@@ -520,6 +522,7 @@ export async function startSessionServer(
   );
   const webDir = await resolveExistingWebDir();
   const sessionId = crypto.randomUUID();
+  const startedAt = new Date();
   const { targetFiles, focusDirPrefixes } = await normalizeRequestedFiles(
     workspaceRoot,
     options.files,
@@ -1055,6 +1058,29 @@ export async function startSessionServer(
             payload: normalizedPayload,
             writtenPaths,
           });
+
+          if (action === "finish" || action === "save_only") {
+            try {
+              await archiveSession({
+                sessionId,
+                startedAt,
+                mode: options.mode,
+                workspaceRoot,
+                fromRev: defaults.defaultFromRev,
+                toRev: defaults.defaultToRev,
+                baselines,
+                payload: normalizedPayload,
+                result,
+                archiveEnabled: options.noArchive ? false : undefined,
+              });
+            } catch (archiveErr) {
+              const msg =
+                archiveErr instanceof Error
+                  ? archiveErr.message
+                  : String(archiveErr);
+              console.error(`rovancs warning: failed to archive session: ${msg}`);
+            }
+          }
 
           settled = true;
           sendJson(res, 200, { ok: true, result });
