@@ -45,21 +45,6 @@ function toPierreGitStatus(status: FileChangeStatus): GitStatus | null {
   }
 }
 
-function computeInitialExpandedPaths(paths: readonly string[]): string[] {
-  const expandAll = paths.length <= 60;
-  const dirs = new Set<string>();
-  for (const path of paths) {
-    const parts = path.split("/");
-    const maxDepth = expandAll ? parts.length - 1 : Math.min(2, parts.length - 1);
-    let current = "";
-    for (let i = 0; i < maxDepth; i++) {
-      current = current ? `${current}/${parts[i]}` : parts[i];
-      dirs.add(`${current}/`);
-    }
-  }
-  return Array.from(dirs);
-}
-
 export function FileTreePanel({
   mode,
   entries,
@@ -102,7 +87,7 @@ export function FileTreePanel({
   const { model } = useFileTree({
     paths,
     initialExpansion: "closed",
-    initialExpandedPaths: computeInitialExpandedPaths(paths),
+    initialExpandedPaths: [],
     flattenEmptyDirectories: true,
     initialSelectedPaths: selectedFile ? [selectedFile] : [],
     gitStatus: gitStatusEntries,
@@ -174,7 +159,7 @@ export function FileTreePanel({
     }
     model.resetPaths({
       preparedInput: prepared,
-      initialExpandedPaths: computeInitialExpandedPaths(paths),
+      initialExpandedPaths: [],
     });
     if (activeSearch) {
       model.setSearch(activeSearch);
@@ -225,6 +210,12 @@ export function FileTreePanel({
       "--trees-fg-override": "var(--tx-fg)",
       "--trees-fg-muted-override": "var(--tx-fg-muted)",
       "--trees-accent-override": "var(--tx-accent)",
+      "--trees-focus-ring-color-override": "var(--tx-accent)",
+      "--trees-status-modified-override": "var(--tx-accent)",
+      "--trees-status-renamed-override": "var(--tx-accent)",
+      "--trees-status-added-override": "var(--tx-success)",
+      "--trees-status-untracked-override": "var(--tx-success)",
+      "--trees-status-deleted-override": "var(--tx-danger)",
       "--trees-selected-bg-override": "var(--tx-tree-selected)",
       "--trees-selected-fg-override": "var(--tx-fg-strong)",
       "--trees-bg-muted-override": "var(--tx-hover)",

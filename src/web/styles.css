@@ -5,7 +5,7 @@ html[data-theme="dark"] {
   --tx-bg-elevated: #1c1e22;
   --tx-bg-card: #181a1e;
   --tx-hover: rgba(255, 255, 255, 0.05);
-  --tx-tree-selected: rgba(110, 168, 254, 0.14);
+  --tx-tree-selected: rgba(87, 194, 136, 0.14);
 
   --tx-fg: #dcdde0;
   --tx-fg-strong: #f4f5f7;
@@ -15,13 +15,17 @@ html[data-theme="dark"] {
   --tx-border: #25282e;
   --tx-border-subtle: #1d1f24;
 
-  --tx-accent: #6ea8fe;
-  --tx-accent-hover: #8ab9ff;
-  --tx-accent-fg: #0b1220;
-  --tx-accent-soft: rgba(110, 168, 254, 0.14);
+  --tx-accent: #57c288;
+  --tx-accent-hover: #6fd19c;
+  --tx-accent-fg: #071a10;
+  --tx-accent-soft: rgba(87, 194, 136, 0.14);
+  --tx-focus-ring: rgba(87, 194, 136, 0.36);
 
   --tx-danger: #f87171;
+  --tx-danger-soft: rgba(248, 113, 113, 0.12);
   --tx-success: #4ade80;
+  --tx-success-soft: rgba(74, 222, 128, 0.12);
+  --tx-success-ring: rgba(74, 222, 128, 0.16);
   --tx-warning: #fbbf24;
 
   --tx-comment-bg: rgba(245, 189, 65, 0.14);
@@ -30,14 +34,14 @@ html[data-theme="dark"] {
   --tx-comment-active-border: rgba(245, 189, 65, 0.85);
 
   --tx-editor-active-line: rgba(255, 255, 255, 0.03);
-  --tx-editor-selection: rgba(110, 168, 254, 0.22);
+  --tx-editor-selection: rgba(87, 194, 136, 0.22);
 
-  --tx-syn-heading: #93c5fd;
-  --tx-syn-comment: #6b7280;
-  --tx-syn-keyword: #c4b5fd;
-  --tx-syn-string: #86efac;
-  --tx-syn-number: #fdba74;
-  --tx-syn-meta: #7dd3fc;
+  --tx-syn-heading: #72d4a0;
+  --tx-syn-comment: #737c77;
+  --tx-syn-keyword: #a7ce7c;
+  --tx-syn-string: #dfb074;
+  --tx-syn-number: #df8e78;
+  --tx-syn-meta: #6bc4bc;
 
   --tx-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.48), 0 0 0 1px var(--tx-border);
 
@@ -48,6 +52,9 @@ html[data-theme="dark"] {
 
   --diffs-font-family: var(--tx-font-editor);
   --diffs-header-font-family: var(--tx-font-ui);
+  --diffs-modified-color-override: var(--tx-accent);
+
+  accent-color: var(--tx-accent);
 }
 
 html[data-code-font="libertinus-mono"] {
@@ -65,8 +72,8 @@ html[data-theme="light"] {
   --tx-bg-subtle: #f4f2ed;
   --tx-bg-elevated: #ffffff;
   --tx-bg-card: #ffffff;
-  --tx-hover: rgba(15, 23, 42, 0.045);
-  --tx-tree-selected: rgba(37, 99, 235, 0.1);
+  --tx-hover: rgba(20, 26, 22, 0.045);
+  --tx-tree-selected: rgba(31, 111, 74, 0.12);
 
   --tx-fg: #26272b;
   --tx-fg-strong: #111215;
@@ -76,13 +83,17 @@ html[data-theme="light"] {
   --tx-border: #e5e2db;
   --tx-border-subtle: #edeae3;
 
-  --tx-accent: #2563eb;
-  --tx-accent-hover: #1d4ed8;
+  --tx-accent: #1f6f4a;
+  --tx-accent-hover: #175739;
   --tx-accent-fg: #ffffff;
-  --tx-accent-soft: rgba(37, 99, 235, 0.1);
+  --tx-accent-soft: rgba(31, 111, 74, 0.11);
+  --tx-focus-ring: rgba(31, 111, 74, 0.28);
 
   --tx-danger: #dc2626;
-  --tx-success: #16a34a;
+  --tx-danger-soft: rgba(220, 38, 38, 0.1);
+  --tx-success: #15803d;
+  --tx-success-soft: rgba(21, 128, 61, 0.11);
+  --tx-success-ring: rgba(21, 128, 61, 0.16);
   --tx-warning: #d97706;
 
   --tx-comment-bg: rgba(245, 158, 11, 0.14);
@@ -90,17 +101,17 @@ html[data-theme="light"] {
   --tx-comment-active-bg: rgba(245, 158, 11, 0.28);
   --tx-comment-active-border: rgba(217, 119, 6, 0.85);
 
-  --tx-editor-active-line: rgba(15, 23, 42, 0.028);
-  --tx-editor-selection: rgba(37, 99, 235, 0.16);
+  --tx-editor-active-line: rgba(20, 26, 22, 0.03);
+  --tx-editor-selection: rgba(31, 111, 74, 0.16);
 
-  --tx-syn-heading: #1d4ed8;
-  --tx-syn-comment: #8b919d;
-  --tx-syn-keyword: #6d28d9;
-  --tx-syn-string: #15803d;
-  --tx-syn-number: #c2410c;
-  --tx-syn-meta: #0369a1;
+  --tx-syn-heading: #1b6442;
+  --tx-syn-comment: #7d857f;
+  --tx-syn-keyword: #4d6b22;
+  --tx-syn-string: #8a5a19;
+  --tx-syn-number: #a8492e;
+  --tx-syn-meta: #1d6b66;
 
-  --tx-shadow-popover: 0 12px 28px rgba(15, 23, 42, 0.12), 0 0 0 1px var(--tx-border);
+  --tx-shadow-popover: 0 12px 28px rgba(20, 26, 22, 0.12), 0 0 0 1px var(--tx-border);
 }
 
 *,
@@ -353,6 +364,7 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   cursor: pointer;
   font-size: 16px;
   line-height: 1;
@@ -362,6 +374,45 @@ body,
 .tx-icon-btn:hover {
   background: var(--tx-hover);
   color: var(--tx-fg-strong);
+}
+
+.tx-icon-btn-badged {
+  width: auto;
+  min-width: 26px;
+  padding: 0 5px 0 6px;
+  gap: 3px;
+}
+
+.tx-icon-btn-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--tx-accent-soft);
+  color: var(--tx-accent);
+  font-family: var(--tx-font-ui);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.tx-btn:focus-visible,
+.tx-icon-btn:focus-visible,
+.tx-chip-btn:focus-visible,
+.tx-mode-tab:focus-visible,
+.tx-seg-btn:focus-visible,
+.tx-active-file-chip:focus-visible,
+.tx-selection-pill:focus-visible,
+.tx-mini-btn:focus-visible,
+.tx-inline-link-btn:focus-visible,
+.tx-tree-search-clear:focus-visible,
+.tx-autoclose-toggle input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--tx-accent);
+  outline-offset: 1px;
 }
 
 .tx-chip-btn {
@@ -456,7 +507,7 @@ body,
 }
 
 .tx-select:focus {
-  outline: 2px solid var(--tx-accent-soft);
+  outline: 2px solid var(--tx-focus-ring);
   border-color: var(--tx-accent);
 }
 
@@ -476,6 +527,7 @@ body,
 .tx-textarea:focus {
   outline: none;
   border-color: var(--tx-accent);
+  box-shadow: 0 0 0 2px var(--tx-focus-ring);
 }
 
 .tx-btn-row {
@@ -609,6 +661,7 @@ body,
 .tx-tree-search-input:focus {
   outline: none;
   border-color: var(--tx-accent);
+  box-shadow: 0 0 0 2px var(--tx-focus-ring);
 }
 
 .tx-tree-search-clear {
@@ -972,7 +1025,7 @@ body,
 .tx-status-added,
 .tx-status-untracked {
   color: var(--tx-success);
-  background: rgba(74, 222, 128, 0.12);
+  background: var(--tx-success-soft);
 }
 
 .tx-status-modified,
@@ -983,7 +1036,7 @@ body,
 
 .tx-status-deleted {
   color: var(--tx-danger);
-  background: rgba(248, 113, 113, 0.12);
+  background: var(--tx-danger-soft);
 }
 
 .tx-diff-scroll {
@@ -1001,6 +1054,7 @@ body,
   overflow: hidden;
   --diffs-font-family: var(--tx-font-editor);
   --diffs-header-font-family: var(--tx-font-ui);
+  --diffs-modified-color-override: var(--tx-accent);
 }
 
 /* Diff inline annotations */
@@ -1350,7 +1404,7 @@ body,
 
 .tx-finish-status-dot.is-finish {
   background: var(--tx-success);
-  box-shadow: 0 0 0 4px rgba(74, 222, 128, 0.16);
+  box-shadow: 0 0 0 4px var(--tx-success-ring);
 }
 
 .tx-finish-status-dot.is-cancel {

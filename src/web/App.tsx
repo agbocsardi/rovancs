@@ -1086,6 +1086,10 @@ export function App() {
   const activeDraft = selectedFile ? draftContents.get(selectedFile) : undefined;
   const activeFileError =
     selectedFile && fileError && fileError.path === selectedFile ? fileError.message : null;
+  const expandAnnotationsLabel =
+    comments.length > 0
+      ? `Expand annotations panel (${comments.length} ${comments.length === 1 ? "annotation" : "annotations"})`
+      : "Expand annotations panel";
 
   return (
     <div className="tx-shell">
@@ -1203,18 +1207,6 @@ export function App() {
             )}
           </button>
 
-          {rightCollapsed && (
-            <button
-              type="button"
-              className="tx-chip-btn"
-              onClick={() => setRightCollapsed(false)}
-              title="Expand annotations panel"
-              aria-label="Expand annotations panel"
-            >
-              Notes{comments.length > 0 ? ` (${comments.length})` : ""}
-            </button>
-          )}
-
           <button
             type="button"
             className="tx-btn tx-btn-ghost"
@@ -1275,6 +1267,30 @@ export function App() {
                 ? "Finish & Send to Agent"
                 : "Save & Send to Agent"}
           </button>
+          {rightCollapsed && (
+            <button
+              type="button"
+              className={comments.length > 0 ? "tx-icon-btn tx-icon-btn-badged" : "tx-icon-btn"}
+              onClick={() => setRightCollapsed(false)}
+              title={expandAnnotationsLabel}
+              aria-label={expandAnnotationsLabel}
+            >
+              {comments.length > 0 && (
+                <span className="tx-icon-btn-badge" aria-hidden="true">
+                  {comments.length}
+                </span>
+              )}
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M10 3.5L5.5 8L10 12.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
         </div>
       </header>
 
