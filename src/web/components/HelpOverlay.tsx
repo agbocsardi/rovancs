@@ -5,13 +5,54 @@ export interface HelpOverlayProps {
 }
 
 export function HelpOverlay({ onClose }: HelpOverlayProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     closeBtnRef.current?.focus();
+
+    const getFocusableElements = (): HTMLElement[] => {
+      const container = dialogRef.current;
+      if (!container) return [];
+      const selector =
+        'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+        (el) => el.offsetParent !== null || el === document.activeElement,
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const focusables = getFocusableElements();
+      if (focusables.length === 0) {
+        e.preventDefault();
+        dialogRef.current?.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (!dialogRef.current?.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
+      if (e.shiftKey) {
+        if (active === first) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
       previouslyFocused?.focus();
     };
   }, []);
@@ -24,7 +65,12 @@ export function HelpOverlay({ onClose }: HelpOverlayProps) {
       aria-labelledby="tx-help-title"
       onClick={onClose}
     >
-      <div className="tx-help-card" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="tx-help-card"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="tx-help-header">
           <h2 id="tx-help-title" className="tx-help-title">
             Help &amp; Shortcuts

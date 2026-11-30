@@ -1,15 +1,31 @@
-import { useMemo, useState } from "react";
-import type { CommentItem } from "../../shared/types.js";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  CommentItem,
+  PriorCommentItem,
+  PriorSessionContext,
+} from "../../shared/types.js";
 import { formatLineRange, sliceStartSafe } from "../lib/anchors.js";
+
+function getFileBasename(filePath: string): string {
+  const idx = filePath.lastIndexOf("/");
+  return idx >= 0 ? filePath.slice(idx + 1) : filePath;
+}
+
+function formatShortRevBadge(revId: string): string {
+  if (revId.startsWith("snapshot:")) return "prior";
+  return revId.slice(0, 7);
+}
 
 export interface CommentsPanelProps {
   comments: CommentItem[];
+  priorSession?: PriorSessionContext;
   selectedFile: string | null;
   activeCommentId: string | null;
   editedFileCount: number;
   generalNote: string;
   onChangeGeneralNote: (note: string) => void;
   onJumpToComment: (comment: CommentItem) => void;
+  onJumpToPriorComment?: (item: PriorCommentItem) => void;
   onUpdateComment: (commentId: string, nextBody: string) => void;
   onDeleteComment: (commentId: string) => void;
   collapsed: boolean;
@@ -20,12 +36,14 @@ export interface CommentsPanelProps {
 
 export function CommentsPanel({
   comments,
+  priorSession,
   selectedFile,
   activeCommentId,
   editedFileCount,
   generalNote,
   onChangeGeneralNote,
   onJumpToComment,
+  onJumpToPriorComment,
   onUpdateComment,
   onDeleteComment,
   collapsed,
@@ -33,9 +51,71 @@ export function CommentsPanel({
   width,
   isOverlay = false,
 }: CommentsPanelProps) {
+  const priorComments = priorSession?.comments ?? [];
+  const hasPrior = Boolean(
+    priorSession && (priorSession.comments.length > 0 || priorSession.generalNote),
+  );
+
+  const [activeTab, setActiveTab] = useState<"notes" | "prior">(() =>
+    priorSession && priorSession.comments.length > 0 && comments.length === 0
+      ? "prior"
+      : "notes",
+  );
+  const [verifiedIds, setVerifiedIds] = useState<Set<string>>(() => new Set());
   const [filterScope, setFilterScope] = useState<"all" | "current">("all");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
+
+  const prevCommentCountRef = useRef(comments.length);
+  const prevActiveCommentIdRef = useRef(activeCommentId);
+  const prevPriorSessionIdRef = useRef(priorSession?.sessionId);
+
+  // Sync tab & reset local verification checkboxes if a different priorSession loads
+  useEffect(() => {
+    if (priorSession?.sessionId !== prevPriorSessionIdRef.current) {
+      prevPriorSessionIdRef.current = priorSession?.sessionId;
+      setVerifiedIds(new Set());
+      if (priorSession && priorSession.comments.length > 0 && comments.length === 0) {
+        setActiveTab("prior");
+      } else if (!hasPrior) {
+        setActiveTab("notes");
+      }
+    } else if (!hasPrior && activeTab === "prior") {
+      setActiveTab("notes");
+    }
+  }, [priorSession, hasPrior, comments.length, activeTab]);
+
+  // Automatically switch to "notes" when a new comment is added or an existing note is selected
+  useEffect(() => {
+    if (comments.length > prevCommentCountRef.current) {
+      setActiveTab("notes");
+    }
+    prevCommentCountRef.current = comments.length;
+  }, [comments.length]);
+
+  useEffect(() => {
+    if (activeCommentId && activeCommentId !== prevActiveCommentIdRef.current) {
+      setActiveTab("notes");
+    }
+    prevActiveCommentIdRef.current = activeCommentId;
+  }, [activeCommentId]);
+
+  const toggleVerified = (id: string) => {
+    setVerifiedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const verifiedCount = useMemo(
+    () => priorComments.filter((item) => verifiedIds.has(item.id)).length,
+    [priorComments, verifiedIds],
+  );
 
   const visibleComments = useMemo(() => {
     const list =
@@ -71,6 +151,10 @@ export function CommentsPanel({
     return null;
   }
 
+  const effectiveTab = hasPrior ? activeTab : "notes";
+  const verifiedPct =
+    priorComments.length > 0 ? Math.round((verifiedCount / priorComments.length) * 100) : 0;
+
   return (
     <aside
       className={`tx-sidebar tx-sidebar-right ${isOverlay ? "is-overlay" : ""}`}
@@ -78,29 +162,59 @@ export function CommentsPanel({
       aria-label="Comments and session summary"
     >
       <div className="tx-sidebar-header">
-        <div className="tx-sidebar-title-group">
-          <span className="tx-sidebar-title">Notes</span>
-          <span className="tx-pill-count">{comments.length}</span>
-        </div>
-        <div className="tx-sidebar-actions">
-          <div className="tx-segmented tx-segmented-sm" role="group" aria-label="Filter comments">
+        {hasPrior ? (
+          <div
+            className="tx-segmented tx-panel-tabs"
+            role="tablist"
+            aria-label="Annotations view"
+          >
             <button
               type="button"
-              className={`tx-seg-btn ${filterScope === "all" ? "is-active" : ""}`}
-              onClick={() => setFilterScope("all")}
+              role="tab"
+              aria-selected={effectiveTab === "notes"}
+              className={`tx-panel-tab ${effectiveTab === "notes" ? "is-active" : ""}`}
+              onClick={() => setActiveTab("notes")}
             >
-              All
+              Notes <span className="tx-panel-tab-count">({comments.length})</span>
             </button>
             <button
               type="button"
-              className={`tx-seg-btn ${filterScope === "current" ? "is-active" : ""}`}
-              onClick={() => setFilterScope("current")}
-              disabled={!selectedFile}
-              title={`Current file (${currentFileCount})`}
+              role="tab"
+              aria-selected={effectiveTab === "prior"}
+              className={`tx-panel-tab ${effectiveTab === "prior" ? "is-active" : ""}`}
+              onClick={() => setActiveTab("prior")}
             >
-              File
+              Prior <span className="tx-panel-tab-count">({priorComments.length})</span>
             </button>
           </div>
+        ) : (
+          <div className="tx-sidebar-title-group">
+            <span className="tx-sidebar-title">Notes</span>
+            <span className="tx-pill-count">{comments.length}</span>
+          </div>
+        )}
+
+        <div className="tx-sidebar-actions">
+          {!hasPrior && (
+            <div className="tx-segmented tx-segmented-sm" role="group" aria-label="Filter comments">
+              <button
+                type="button"
+                className={`tx-seg-btn ${filterScope === "all" ? "is-active" : ""}`}
+                onClick={() => setFilterScope("all")}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                className={`tx-seg-btn ${filterScope === "current" ? "is-active" : ""}`}
+                onClick={() => setFilterScope("current")}
+                disabled={!selectedFile}
+                title={`Current file (${currentFileCount})`}
+              >
+                File
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="tx-icon-btn"
@@ -121,8 +235,116 @@ export function CommentsPanel({
         </div>
       </div>
 
-      <div className="tx-comments-scroll">
-        {visibleComments.length === 0 ? (
+      {hasPrior && effectiveTab === "notes" && (
+        <div className="tx-comments-subbar">
+          <span className="tx-comments-subbar-label">Scope</span>
+          <div className="tx-segmented tx-segmented-sm" role="group" aria-label="Filter comments">
+            <button
+              type="button"
+              className={`tx-seg-btn ${filterScope === "all" ? "is-active" : ""}`}
+              onClick={() => setFilterScope("all")}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              className={`tx-seg-btn ${filterScope === "current" ? "is-active" : ""}`}
+              onClick={() => setFilterScope("current")}
+              disabled={!selectedFile}
+              title={`Current file (${currentFileCount})`}
+            >
+              File
+            </button>
+          </div>
+        </div>
+      )}
+
+      {hasPrior && effectiveTab === "prior" && priorComments.length > 0 && (
+        <div className="tx-prior-progress" aria-live="polite">
+          <div className="tx-prior-progress-row">
+            <span
+              className={`tx-prior-progress-text ${verifiedCount === priorComments.length ? "is-complete" : ""}`}
+            >
+              {verifiedCount} / {priorComments.length} verified
+            </span>
+          </div>
+          <div className="tx-prior-progress-track" aria-hidden="true">
+            <div
+              className="tx-prior-progress-fill"
+              style={{ width: `${verifiedPct}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      <div className="tx-comments-scroll" role={hasPrior ? "tabpanel" : undefined}>
+        {effectiveTab === "prior" && priorSession ? (
+          <div className="tx-comments-list">
+            {priorSession.generalNote && (
+              <div className="tx-prior-general-note">
+                <span className="tx-prior-general-note-label">Prior note</span>
+                <p className="tx-prior-general-note-body">{priorSession.generalNote}</p>
+              </div>
+            )}
+
+            {priorComments.length === 0 ? (
+              !priorSession.generalNote && (
+                <div className="tx-comments-empty">
+                  <p className="tx-comments-empty-title">No prior comments</p>
+                </div>
+              )
+            ) : (
+              priorComments.map((item) => {
+                const isVerified = verifiedIds.has(item.id);
+                const basename = getFileBasename(item.filePath);
+
+                return (
+                  <article
+                    key={item.id}
+                    className={`tx-comment-card tx-prior-card ${isVerified ? "is-verified" : ""}`}
+                    onClick={() => onJumpToPriorComment?.(item)}
+                  >
+                    <div className="tx-prior-card-top">
+                      <input
+                        type="checkbox"
+                        className="tx-prior-checkbox"
+                        checked={isVerified}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleVerified(item.id)}
+                        aria-label={`Mark ${item.refId} as verified`}
+                        title={isVerified ? "Mark unverified" : "Mark verified"}
+                      />
+                      <div className="tx-prior-card-meta">
+                        <span className="tx-prior-ref-badge">[{item.refId}]</span>
+                        <span className="tx-prior-file" title={item.filePath}>
+                          {basename}
+                        </span>
+                        <span className="tx-comment-lines">{formatLineRange(item.anchor)}</span>
+                      </div>
+                    </div>
+
+                    {item.anchor.quote && (
+                      <blockquote className="tx-comment-card-quote tx-prior-quote">
+                        {item.anchor.quote.length > 180
+                          ? `${sliceStartSafe(item.anchor.quote, 180)}…`
+                          : item.anchor.quote}
+                      </blockquote>
+                    )}
+
+                    <p className="tx-comment-card-body tx-prior-body">{item.body}</p>
+
+                    {item.agentReply && (
+                      <div className="tx-prior-reply">
+                        <span className="tx-prior-reply-label">Agent</span>
+                        <p className="tx-prior-reply-body">{item.agentReply}</p>
+                      </div>
+                    )}
+                  </article>
+                );
+              })
+            )}
+          </div>
+        ) : visibleComments.length === 0 ? (
           <div className="tx-comments-empty">
             <p className="tx-comments-empty-title">
               {filterScope === "current" ? "No notes on this file" : "No notes yet"}
@@ -136,7 +358,7 @@ export function CommentsPanel({
               const fileLabel = comment.filePath;
               const revBadge =
                 comment.anchor.fromRev && comment.anchor.toRev
-                  ? `${comment.anchor.fromRev.slice(0, 7)}→${comment.anchor.toRev.slice(0, 7)}`
+                  ? `${formatShortRevBadge(comment.anchor.fromRev)}→${formatShortRevBadge(comment.anchor.toRev)}`
                   : null;
 
               return (

@@ -5,6 +5,7 @@ import type {
   DiffFileResponse,
   DocumentState,
   FinishFileEdit,
+  PriorCommentItem,
   SessionFinishAction,
   SessionInitPayload,
   SessionMode,
@@ -28,8 +29,8 @@ import {
   resolveFinalCommentAnchors,
 } from "./lib/anchors.js";
 import { FileTreePanel } from "./components/FileTreePanel.js";
-import { DocumentEditor } from "./components/DocumentEditor.js";
-import { DiffReview } from "./components/DiffReview.js";
+import { DocumentEditor, type EditorJumpRequest } from "./components/DocumentEditor.js";
+import { DiffReview, type DiffJumpRequest } from "./components/DiffReview.js";
 import { CommentsPanel } from "./components/CommentsPanel.js";
 import { FinishSummary } from "./components/FinishSummary.js";
 import { HelpOverlay } from "./components/HelpOverlay.js";
@@ -141,21 +142,25 @@ export function App() {
   const [autoCloseBlocked, setAutoCloseBlocked] = useState(false);
   const [autoCloseCountdown, setAutoCloseCountdown] = useState<number | null>(null);
   const [viewportWidth, setViewportWidth] = useState<number>(getViewportWidth);
-  const isOverlayMode = viewportWidth <= NARROW_OVERLAY_MAX_WIDTH;
+  const isOverlayMode = viewportWidth < NARROW_OVERLAY_MAX_WIDTH;
 
   const [appearanceOpen, setAppearanceOpen] = useState(false);
-  const [appearancePos, setAppearancePos] = useState<{ top: number; left: number; width: number } | null>(
-    null,
-  );
+  const [appearancePos, setAppearancePos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
 
   const [session, setSession] = useState<SessionInitPayload | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const canReview = Boolean(session && (session.isGitRepo || session.priorSession));
 
   const [mode, setMode] = useState<SessionMode>("edit");
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => getViewportWidth() < 1040);
   const [rightCollapsed, setRightCollapsed] = useState<boolean>(
-    () => getViewportWidth() <= NARROW_OVERLAY_MAX_WIDTH,
+    () => getViewportWidth() < NARROW_OVERLAY_MAX_WIDTH,
   );
   const [leftWidth, setLeftWidth] = useState<number>(() =>
     readStoredWidth("rovancs.leftWidth", LEFT_DEFAULT_WIDTH, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH),
@@ -192,7 +197,8 @@ export function App() {
   // Comments & general note
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
-  const [jumpRequest, setJumpRequest] = useState<{ commentId: string; nonce: number } | null>(null);
+  const [jumpRequest, setJumpRequest] = useState<EditorJumpRequest | null>(null);
+  const [diffJumpRequest, setDiffJumpRequest] = useState<DiffJumpRequest | null>(null);
   const [generalNote, setGeneralNote] = useState("");
 
   // Submission / finish state
@@ -309,10 +315,11 @@ export function App() {
       if (!btn) return;
       const rect = btn.getBoundingClientRect();
       const width = Math.min(228, Math.max(180, window.innerWidth - 16));
-      const top = Math.min(window.innerHeight - 16, rect.bottom + 6);
+      const top = Math.min(window.innerHeight - 132, rect.bottom + 6);
+      const maxHeight = Math.max(120, window.innerHeight - top - 12);
       const preferredLeft = rect.right - width;
       const left = Math.max(8, Math.min(window.innerWidth - width - 8, preferredLeft));
-      setAppearancePos({ top, left, width });
+      setAppearancePos({ top, left, width, maxHeight });
     };
     updatePosition();
     window.addEventListener("resize", updatePosition);
@@ -508,11 +515,19 @@ export function App() {
         if (cancelled) return;
         setSession(payload);
         setHasSavedToDisk(payload.hasSavedToDisk);
-        setMode(payload.isGitRepo ? payload.mode : "edit");
+        const payloadCanReview = Boolean(payload.isGitRepo || payload.priorSession);
+        setMode(payloadCanReview ? payload.mode : "edit");
         setFromRev(payload.defaultFromRev);
         setToRev(payload.defaultToRev);
         const first = payload.initialFile ?? payload.targetFiles[0] ?? payload.files[0]?.path ?? null;
         setSelectedFile(first);
+        if (
+          payload.priorSession &&
+          payload.priorSession.comments.length > 0 &&
+          getViewportWidth() >= NARROW_OVERLAY_MAX_WIDTH
+        ) {
+          setRightCollapsed(false);
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -643,7 +658,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!session || !session.isGitRepo) return;
+    if (!canReview) return;
     let cancelled = false;
     setReviewFilesLoading(true);
     fetchRevisionDiffSummary(fromRev, toRev)
@@ -677,7 +692,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [session, reviewFetchSeq, fromRev, toRev, saveSeq]);
+  }, [canReview, reviewFetchSeq, fromRev, toRev, saveSeq]);
 
   // Merge in-memory dirty drafts into review file list whenever working tree is one of the endpoints
   const effectiveReviewEntries = useMemo<TreeFileEntry[]>(() => {
@@ -751,11 +766,7 @@ export function App() {
     fetchFileDiff(effectiveReviewFile, fromRev, toRev)
       .then((res) => {
         if (cancelled) return;
-        setDiffData({
-          ...res,
-          oldContent: res.oldContent !== null ? normalizeLineEndings(res.oldContent) : null,
-          newContent: res.newContent !== null ? normalizeLineEndings(res.newContent) : null,
-        });
+        setDiffData(res);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -933,6 +944,7 @@ export function App() {
         pendingJumpRef.current = null;
         setMode("edit");
         setJumpRequest((prev) => ({
+          kind: "comment",
           commentId: comment.id,
           nonce: (prev?.nonce ?? 0) + 1,
         }));
@@ -940,7 +952,7 @@ export function App() {
         const targetFromRev = comment.anchor.fromRev ?? fromRev;
         const targetToRev = comment.anchor.toRev ?? toRev;
         const willFetchSummary =
-          Boolean(session?.isGitRepo) &&
+          canReview &&
           (mode !== "review" || targetFromRev !== fromRev || targetToRev !== toRev);
 
         if (willFetchSummary) {
@@ -959,7 +971,7 @@ export function App() {
           }
         } else {
           pendingJumpRef.current = null;
-          if (session?.isGitRepo && mode !== "review") {
+          if (canReview && mode !== "review") {
             enterReviewMode();
           }
           if (!effectiveReviewEntriesRef.current.some((f) => f.path === comment.filePath)) {
@@ -968,7 +980,48 @@ export function App() {
         }
       }
     },
-    [session?.isGitRepo, mode, fromRev, toRev, enterReviewMode, isOverlayMode],
+    [canReview, mode, fromRev, toRev, enterReviewMode, isOverlayMode],
+  );
+
+  const handleJumpToPriorComment = useCallback(
+    (item: PriorCommentItem) => {
+      setSelectedFile(item.filePath);
+      if (isOverlayMode) {
+        setRightCollapsed(true);
+      }
+      if (mode === "edit") {
+        pendingJumpRef.current = null;
+        setJumpRequest((prev) => ({
+          kind: "line",
+          filePath: item.filePath,
+          startLine: item.anchor.startLine,
+          endLine: item.anchor.endLine,
+          quote: item.anchor.quote,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      } else {
+        setDiffJumpRequest((prev) => ({
+          filePath: item.filePath,
+          startLine: item.anchor.startLine,
+          endLine: item.anchor.endLine,
+          quote: item.anchor.quote,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+        if (reviewFilesLoading) {
+          pendingJumpRef.current = {
+            filePath: item.filePath,
+            fromRev,
+            toRev,
+          };
+        } else {
+          pendingJumpRef.current = null;
+          if (!effectiveReviewEntriesRef.current.some((f) => f.path === item.filePath)) {
+            setReviewShowAllFiles(true);
+          }
+        }
+      }
+    },
+    [mode, fromRev, toRev, reviewFilesLoading, isOverlayMode],
   );
 
   const handleEditCurrentFromReview = useCallback((filePath: string) => {
@@ -1127,11 +1180,15 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
+        if (helpOpen) return;
         void handleSaveToDisk();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        if (helpOpen) return;
+        if (helpOpen) {
+          e.preventDefault();
+          return;
+        }
         const target = e.target as HTMLElement | null;
         if (
           target &&
@@ -1168,6 +1225,7 @@ export function App() {
         if (appearanceOpen) {
           e.preventDefault();
           setAppearanceOpen(false);
+          appearanceBtnRef.current?.focus();
           return;
         }
         if (isOverlayMode && (!sidebarCollapsed || !rightCollapsed)) {
@@ -1182,6 +1240,13 @@ export function App() {
         e.preventDefault();
         e.stopPropagation();
         setHelpOpen(false);
+        return;
+      }
+      if (appearanceOpen && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setAppearanceOpen(false);
+        appearanceBtnRef.current?.focus();
       }
     };
     window.addEventListener("keydown", onCaptureKeyDown, true);
@@ -1287,10 +1352,14 @@ export function App() {
   const activeDraft = selectedFile ? draftContents.get(selectedFile) : undefined;
   const activeFileError =
     selectedFile && fileError && fileError.path === selectedFile ? fileError.message : null;
+  const priorCommentCount = session.priorSession?.comments.length ?? 0;
+  const rightToggleBadgeCount = comments.length > 0 ? comments.length : priorCommentCount;
   const expandAnnotationsLabel =
     comments.length > 0
       ? `Expand annotations panel (${comments.length} ${comments.length === 1 ? "annotation" : "annotations"})`
-      : "Expand annotations panel";
+      : priorCommentCount > 0
+        ? `Expand annotations panel (${priorCommentCount} prior ${priorCommentCount === 1 ? "comment" : "comments"})`
+        : "Expand annotations panel";
 
   const hasOpenOverlayDrawer = isOverlayMode && (!sidebarCollapsed || !rightCollapsed);
 
@@ -1375,18 +1444,20 @@ export function App() {
           <button
             type="button"
             className={`tx-mode-tab ${mode === "review" ? "is-active" : ""}`}
-            disabled={!session.isGitRepo}
+            disabled={!canReview}
             onClick={() => {
-              if (session.isGitRepo) enterReviewMode();
+              if (canReview) enterReviewMode();
             }}
             title={
-              session.isGitRepo
-                ? "Review git revisions and diffs"
-                : "Git repository required for revision history"
+              canReview
+                ? session.isGitRepo
+                  ? "Review git revisions and diffs"
+                  : "Review changes since prior session snapshot"
+                : "Git repository or prior session snapshot required for review"
             }
           >
             Review
-            {session.isGitRepo && effectiveReviewEntries.length > 0 && (
+            {canReview && effectiveReviewEntries.length > 0 && (
               <span className="tx-tab-badge tx-tab-badge-neutral">
                 {effectiveReviewEntries.length}
               </span>
@@ -1428,6 +1499,7 @@ export function App() {
                         top: appearancePos.top,
                         left: appearancePos.left,
                         width: appearancePos.width,
+                        maxHeight: appearancePos.maxHeight,
                       }
                     : undefined
                 }
@@ -1554,14 +1626,16 @@ export function App() {
           {rightCollapsed && (
             <button
               type="button"
-              className={comments.length > 0 ? "tx-icon-btn tx-icon-btn-badged" : "tx-icon-btn"}
+              className={
+                rightToggleBadgeCount > 0 ? "tx-icon-btn tx-icon-btn-badged" : "tx-icon-btn"
+              }
               onClick={openRightSidebar}
               title={expandAnnotationsLabel}
               aria-label={expandAnnotationsLabel}
             >
-              {comments.length > 0 && (
+              {rightToggleBadgeCount > 0 && (
                 <span className="tx-icon-btn-badge" aria-hidden="true">
-                  {comments.length}
+                  {rightToggleBadgeCount}
                 </span>
               )}
               <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -1663,6 +1737,9 @@ export function App() {
               fromRev={fromRev}
               toRev={toRev}
               revisions={session.revisions}
+              isGitRepo={session.isGitRepo}
+              priorSession={session.priorSession}
+              jumpRequest={diffJumpRequest}
               diffData={diffData}
               diffLoading={diffLoading}
               diffError={diffError}
@@ -1697,12 +1774,14 @@ export function App() {
 
         <CommentsPanel
           comments={comments}
+          priorSession={session.priorSession}
           selectedFile={selectedFile}
           activeCommentId={activeCommentId}
           editedFileCount={dirtyFiles.size}
           generalNote={generalNote}
           onChangeGeneralNote={setGeneralNote}
           onJumpToComment={handleJumpToComment}
+          onJumpToPriorComment={handleJumpToPriorComment}
           onUpdateComment={handleUpdateComment}
           onDeleteComment={handleDeleteComment}
           collapsed={rightCollapsed}

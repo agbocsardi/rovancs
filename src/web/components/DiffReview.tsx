@@ -5,15 +5,27 @@ import type {
   CommentAnchor,
   CommentItem,
   DiffFileResponse,
+  PriorSessionContext,
   RevisionRef,
 } from "../../shared/types.js";
-import { buildLineAnchor, formatLineRange } from "../lib/anchors.js";
+import { buildLineAnchor, formatLineRange, normalizeLineEndings } from "../lib/anchors.js";
+
+export interface DiffJumpRequest {
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  quote?: string;
+  nonce: number;
+}
 
 export interface DiffReviewProps {
   filePath: string | null;
   fromRev: string;
   toRev: string;
   revisions: RevisionRef[];
+  isGitRepo: boolean;
+  priorSession?: PriorSessionContext;
+  jumpRequest?: DiffJumpRequest | null;
   diffData: DiffFileResponse | null;
   diffLoading: boolean;
   diffError: string | null;
@@ -42,6 +54,7 @@ function formatCompactRev(revId: string, revisions: RevisionRef[]): string {
   if (revId === "staged") return "Staged";
   if (revId === "HEAD") return "HEAD";
   if (revId === "EMPTY") return "Empty";
+  if (revId.startsWith("snapshot:")) return "Prior session";
   const match = revisions.find((r) => r.id === revId);
   if (match?.shortHash) return match.shortHash;
   if (match?.label) {
@@ -57,6 +70,9 @@ export function DiffReview({
   fromRev,
   toRev,
   revisions,
+  isGitRepo,
+  priorSession,
+  jumpRequest,
   diffData,
   diffLoading,
   diffError,
@@ -78,9 +94,15 @@ export function DiffReview({
   const manualDiffStyleRef = useRef(false);
   const [overflowMode, setOverflowMode] = useState<"scroll" | "wrap">("wrap");
   const [rangeMenuOpen, setRangeMenuOpen] = useState(false);
-  const [rangeMenuPos, setRangeMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const [rangeMenuPos, setRangeMenuPos] = useState<{
+    top: number;
+    left: number;
+    maxHeight: number;
+  } | null>(null);
   const rangeAnchorRef = useRef<HTMLDivElement | null>(null);
   const rangeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const diffScrollRef = useRef<HTMLDivElement | null>(null);
+  const lastHandledDiffJumpNonceRef = useRef<number>(0);
   const [selectedLines, setSelectedLines] = useState<SelectedLineRange | null>(null);
   const [pendingRange, setPendingRange] = useState<{
     startLine: number;
@@ -114,7 +136,9 @@ export function DiffReview({
       const menuWidth = Math.min(280, window.innerWidth - 16);
       const maxLeft = Math.max(8, window.innerWidth - menuWidth - 8);
       const left = Math.max(8, Math.min(rect.right - menuWidth, maxLeft));
-      setRangeMenuPos({ top: rect.bottom + 6, left });
+      const top = Math.min(window.innerHeight - 132, rect.bottom + 6);
+      const maxHeight = Math.max(120, window.innerHeight - top - 12);
+      setRangeMenuPos({ top, left, maxHeight });
     };
     updatePosition();
 
@@ -132,6 +156,7 @@ export function DiffReview({
         e.preventDefault();
         e.stopPropagation();
         setRangeMenuOpen(false);
+        rangeBtnRef.current?.focus();
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
@@ -159,20 +184,33 @@ export function DiffReview({
       : filePath;
   const draftContent = workingPath ? getDirtyDraft(workingPath) : undefined;
 
+  const normalizedDiffOld = useMemo(
+    () => (diffData && !diffData.isBinary && diffData.oldContent !== null
+      ? normalizeLineEndings(diffData.oldContent)
+      : null),
+    [diffData],
+  );
+  const normalizedDiffNew = useMemo(
+    () => (diffData && !diffData.isBinary && diffData.newContent !== null
+      ? normalizeLineEndings(diffData.newContent)
+      : null),
+    [diffData],
+  );
+
   const effectiveOldContent = useMemo(() => {
     if (!diffData || diffData.isBinary) return null;
     if (fromRev === "working" && draftContent !== undefined) {
       return draftContent;
     }
-    return diffData.oldContent;
-  }, [diffData, fromRev, draftContent]);
+    return normalizedDiffOld;
+  }, [diffData, fromRev, draftContent, normalizedDiffOld]);
   const effectiveNewContent = useMemo(() => {
     if (!diffData || diffData.isBinary) return null;
     if (toRev === "working" && draftContent !== undefined) {
       return draftContent;
     }
-    return diffData.newContent;
-  }, [diffData, toRev, draftContent]);
+    return normalizedDiffNew;
+  }, [diffData, toRev, draftContent, normalizedDiffNew]);
 
   const oldFile = useMemo<FileContents | null>(() => {
     if (!filePath || effectiveOldContent === null) return null;
@@ -194,8 +232,8 @@ export function DiffReview({
     diffData != null &&
     !diffData.isBinary &&
     draftContent !== undefined &&
-    ((toRev === "working" && draftContent !== (diffData.newContent ?? "")) ||
-      (fromRev === "working" && draftContent !== (diffData.oldContent ?? "")));
+    ((toRev === "working" && draftContent !== (normalizedDiffNew ?? "")) ||
+      (fromRev === "working" && draftContent !== (normalizedDiffOld ?? "")));
 
   const isDeletedInWorkingTree =
     (diffData?.status === "deleted" && toRev === "working") ||
@@ -296,29 +334,122 @@ export function DiffReview({
     onAddComment,
   ]);
 
+  const snapshotRevId = useMemo(
+    () =>
+      priorSession?.snapshotRev ??
+      revisions.find((r) => r.id.startsWith("snapshot:"))?.id ??
+      null,
+    [priorSession?.snapshotRev, revisions],
+  );
+
+  const commitRevisions = useMemo(
+    () => revisions.filter((r) => r.kind === "commit"),
+    [revisions],
+  );
+
+  const handlePresetPriorSession = useCallback(() => {
+    if (!snapshotRevId) return;
+    const working = revisions.find((r) => r.id === "working")?.id ?? "working";
+    onChangeRevisions(snapshotRevId, working);
+  }, [snapshotRevId, revisions, onChangeRevisions]);
+
   const handlePresetUncommitted = useCallback(() => {
     const headOrFirst =
       revisions.find((r) => r.id === "HEAD")?.id ??
-      revisions.find((r) => r.kind === "commit")?.id ??
-      revisions[1]?.id ??
+      commitRevisions[0]?.id ??
+      revisions.find((r) => r.kind === "empty")?.id ??
       fromRev;
     const working = revisions.find((r) => r.id === "working")?.id ?? "working";
     onChangeRevisions(headOrFirst, working);
-  }, [revisions, fromRev, onChangeRevisions]);
+  }, [revisions, commitRevisions, fromRev, onChangeRevisions]);
+
+  // Scroll the rendered diff to the target line/quote when jumping from a prior comment
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.nonce === lastHandledDiffJumpNonceRef.current) return;
+    if (!filePath || jumpRequest.filePath !== filePath || diffLoading || !diffData) return;
+
+    lastHandledDiffJumpNonceRef.current = jumpRequest.nonce;
+    const targetLine = Math.max(1, jumpRequest.startLine);
+    const quoteSnippet = jumpRequest.quote?.trim().split(/\r?\n/)[0]?.trim() || "";
+
+    const rafId = window.requestAnimationFrame(() => {
+      const container = diffScrollRef.current;
+      if (!container) return;
+
+      // @pierre/diffs renders inside an open shadow root under <diffs-container>
+      const roots: ParentNode[] = [container];
+      const host = container.querySelector("diffs-container");
+      if (host && host.shadowRoot) {
+        roots.unshift(host.shadowRoot);
+      }
+
+      let targetEl: Element | null = null;
+      for (const root of roots) {
+        const lineNodes = Array.from(root.querySelectorAll("[data-line]"));
+        if (lineNodes.length === 0) continue;
+
+        // Prefer a rendered diff line whose text contains the quoted snippet (closest to targetLine)
+        if (quoteSnippet.length >= 4) {
+          let bestQuoteEl: Element | null = null;
+          let bestQuoteDist = Number.POSITIVE_INFINITY;
+          for (const el of lineNodes) {
+            const text = el.textContent ?? "";
+            if (!text.includes(quoteSnippet)) continue;
+            const n = Number(el.getAttribute("data-line"));
+            const dist = Number.isFinite(n) ? Math.abs(n - targetLine) : 0;
+            if (dist < bestQuoteDist) {
+              bestQuoteDist = dist;
+              bestQuoteEl = el;
+            }
+          }
+          if (bestQuoteEl) {
+            targetEl = bestQuoteEl;
+            break;
+          }
+        }
+
+        // Fall back to the rendered diff line closest to startLine
+        let bestLineEl: Element | null = null;
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (const el of lineNodes) {
+          const n = Number(el.getAttribute("data-line"));
+          if (!Number.isFinite(n)) continue;
+          const dist = Math.abs(n - targetLine);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestLineEl = el;
+          }
+        }
+        if (bestLineEl) {
+          targetEl = bestLineEl;
+          break;
+        }
+      }
+
+      if (targetEl && typeof targetEl.scrollIntoView === "function") {
+        targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
+      }
+    });
+
+    return () => window.cancelAnimationFrame(rafId);
+  }, [jumpRequest, filePath, diffLoading, diffData]);
 
   const handlePresetLastCommit = useCallback(() => {
-    const commits = revisions.filter((r) => r.kind === "commit" || r.kind === "turn");
-    if (commits.length >= 2) {
-      onChangeRevisions(commits[1].id, commits[0].id);
-    } else if (commits.length === 1 && commits[0].parentId) {
-      onChangeRevisions(commits[0].parentId, commits[0].id);
+    const latest = commitRevisions[0];
+    if (!latest) return;
+    if (latest.parentId) {
+      onChangeRevisions(latest.parentId, latest.id);
+    } else if (commitRevisions.length >= 2) {
+      onChangeRevisions(commitRevisions[1].id, latest.id);
     }
-  }, [revisions, onChangeRevisions]);
+  }, [commitRevisions, onChangeRevisions]);
 
-  const hasLastCommitPreset = useMemo(() => {
-    const commits = revisions.filter((r) => r.kind === "commit" || r.kind === "turn");
-    return commits.length >= 2 || (commits.length === 1 && Boolean(commits[0].parentId));
-  }, [revisions]);
+  const hasLastCommitPreset =
+    isGitRepo &&
+    commitRevisions.length >= 1 &&
+    (Boolean(commitRevisions[0].parentId) || commitRevisions.length >= 2);
+
+  const hasAnyPreset = snapshotRevId !== null || isGitRepo;
 
   const diffOptions = useMemo(
     () => ({
@@ -455,6 +586,15 @@ export function DiffReview({
     effectiveOldContent !== null &&
     effectiveNewContent !== null;
 
+  const isLineEndingOnlyChange =
+    isIdentical &&
+    diffData != null &&
+    !diffData.isBinary &&
+    diffData.oldContent !== null &&
+    diffData.newContent !== null &&
+    diffData.oldContent !== diffData.newContent &&
+    normalizedDiffOld === normalizedDiffNew;
+
   const hasFromRevOption = useMemo(
     () => revisions.some((rev) => rev.id === fromRev),
     [revisions, fromRev],
@@ -516,7 +656,7 @@ export function DiffReview({
               onClick={() => setRangeMenuOpen((open) => !open)}
               aria-expanded={rangeMenuOpen}
               aria-haspopup="dialog"
-              title={`Comparing ${fromRev} → ${toRev}. Click to change revision range.`}
+              title={`Comparing ${compactRangeLabel}. Click to change revision range.`}
             >
               <span className="tx-rev-trigger-label">{compactRangeLabel}</span>
               <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
@@ -533,7 +673,11 @@ export function DiffReview({
             {rangeMenuOpen && rangeMenuPos && (
               <div
                 className="tx-rev-popover"
-                style={{ top: rangeMenuPos.top, left: rangeMenuPos.left }}
+                style={{
+                  top: rangeMenuPos.top,
+                  left: rangeMenuPos.left,
+                  maxHeight: rangeMenuPos.maxHeight,
+                }}
                 role="dialog"
                 aria-label="Revision range"
               >
@@ -547,11 +691,15 @@ export function DiffReview({
                     value={fromRev}
                     onChange={(e) => onChangeRevisions(e.target.value, toRev)}
                   >
-                    {!hasFromRevOption && <option value={fromRev}>{fromRev}</option>}
+                    {!hasFromRevOption && (
+                      <option value={fromRev}>{formatCompactRev(fromRev, revisions)}</option>
+                    )}
                     {revisions.map((rev) => (
                       <option key={rev.id} value={rev.id}>
                         {rev.label}
-                        {rev.shortHash ? ` (${rev.shortHash})` : ""}
+                        {rev.shortHash && !rev.label.includes(rev.shortHash)
+                          ? ` (${rev.shortHash})`
+                          : ""}
                       </option>
                     ))}
                   </select>
@@ -567,45 +715,66 @@ export function DiffReview({
                     value={toRev}
                     onChange={(e) => onChangeRevisions(fromRev, e.target.value)}
                   >
-                    {!hasToRevOption && <option value={toRev}>{toRev}</option>}
+                    {!hasToRevOption && (
+                      <option value={toRev}>{formatCompactRev(toRev, revisions)}</option>
+                    )}
                     {revisions.map((rev) => (
                       <option key={rev.id} value={rev.id}>
                         {rev.label}
-                        {rev.shortHash ? ` (${rev.shortHash})` : ""}
+                        {rev.shortHash && !rev.label.includes(rev.shortHash)
+                          ? ` (${rev.shortHash})`
+                          : ""}
                       </option>
                     ))}
                   </select>
                 </div>
 
-                <div className="tx-popover-section">
-                  <span className="tx-popover-label">Presets</span>
-                  <div className="tx-rev-popover-presets">
-                    <button
-                      type="button"
-                      className="tx-chip-btn"
-                      onClick={() => {
-                        handlePresetUncommitted();
-                        setRangeMenuOpen(false);
-                      }}
-                      title="Compare HEAD against Working tree"
-                    >
-                      Uncommitted
-                    </button>
-                    {hasLastCommitPreset && (
-                      <button
-                        type="button"
-                        className="tx-chip-btn"
-                        onClick={() => {
-                          handlePresetLastCommit();
-                          setRangeMenuOpen(false);
-                        }}
-                        title="Compare the latest commit against its parent"
-                      >
-                        Last commit
-                      </button>
-                    )}
+                {hasAnyPreset && (
+                  <div className="tx-popover-section">
+                    <span className="tx-popover-label">Presets</span>
+                    <div className="tx-rev-popover-presets">
+                      {snapshotRevId !== null && (
+                        <button
+                          type="button"
+                          className={`tx-chip-btn ${fromRev === snapshotRevId && toRev === "working" ? "is-active" : ""}`}
+                          onClick={() => {
+                            handlePresetPriorSession();
+                            setRangeMenuOpen(false);
+                          }}
+                          title="Compare the prior session snapshot against Working tree"
+                        >
+                          Prior session
+                        </button>
+                      )}
+                      {isGitRepo && (
+                        <button
+                          type="button"
+                          className="tx-chip-btn"
+                          onClick={() => {
+                            handlePresetUncommitted();
+                            setRangeMenuOpen(false);
+                          }}
+                          title="Compare HEAD against Working tree"
+                        >
+                          Uncommitted
+                        </button>
+                      )}
+                      {hasLastCommitPreset && (
+                        <button
+                          type="button"
+                          className="tx-chip-btn"
+                          onClick={() => {
+                            handlePresetLastCommit();
+                            setRangeMenuOpen(false);
+                          }}
+                          title="Compare the latest commit against its parent"
+                        >
+                          Last commit
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             )}
           </div>
@@ -662,7 +831,7 @@ export function DiffReview({
         </div>
       </div>
 
-      <div className="tx-diff-scroll">
+      <div className="tx-diff-scroll" ref={diffScrollRef}>
         {!filePath ? (
           <div className="tx-empty-state">
             <p className="tx-empty-title">No changed files</p>
@@ -688,14 +857,27 @@ export function DiffReview({
           <div className="tx-empty-state">
             <p className="tx-empty-title">File absent in both revisions</p>
             <p className="tx-empty-sub">
-              Not in <code>{fromRev}</code> or <code>{toRev}</code>.
+              Not in <code>{formatCompactRev(fromRev, revisions)}</code> or{" "}
+              <code>{formatCompactRev(toRev, revisions)}</code>.
             </p>
           </div>
         ) : isIdentical ? (
           <div className="tx-empty-state">
-            <p className="tx-empty-title">No differences</p>
+            <p className="tx-empty-title">
+              {isLineEndingOnlyChange ? "Only line endings changed (CRLF ↔ LF)" : "No differences"}
+            </p>
             <p className="tx-empty-sub">
-              Unchanged between <code>{fromRev}</code> and <code>{toRev}</code>.
+              {isLineEndingOnlyChange ? (
+                <>
+                  Line text matches between <code>{formatCompactRev(fromRev, revisions)}</code> and{" "}
+                  <code>{formatCompactRev(toRev, revisions)}</code>.
+                </>
+              ) : (
+                <>
+                  Unchanged between <code>{formatCompactRev(fromRev, revisions)}</code> and{" "}
+                  <code>{formatCompactRev(toRev, revisions)}</code>.
+                </>
+              )}
             </p>
             <button
               type="button"
@@ -712,7 +894,7 @@ export function DiffReview({
                 oldFile={oldFile}
                 newFile={newFile}
                 options={diffOptions}
-                lineAnnotations={overflowMode === "scroll" ? lineAnnotations : undefined}
+                lineAnnotations={lineAnnotations}
                 selectedLines={selectedLines}
                 renderAnnotation={renderAnnotation}
               />
@@ -721,7 +903,7 @@ export function DiffReview({
                 oldFile={null}
                 newFile={newFile}
                 options={diffOptions}
-                lineAnnotations={overflowMode === "scroll" ? lineAnnotations : undefined}
+                lineAnnotations={lineAnnotations}
                 selectedLines={selectedLines}
                 renderAnnotation={renderAnnotation}
               />
@@ -730,7 +912,7 @@ export function DiffReview({
                 oldFile={oldFile}
                 newFile={null}
                 options={diffOptions}
-                lineAnnotations={overflowMode === "scroll" ? lineAnnotations : undefined}
+                lineAnnotations={lineAnnotations}
                 selectedLines={selectedLines}
                 renderAnnotation={renderAnnotation}
               />

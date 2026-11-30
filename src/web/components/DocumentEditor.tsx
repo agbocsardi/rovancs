@@ -44,13 +44,24 @@ export interface AnchorSpan {
   quote?: string;
 }
 
+export type EditorJumpRequest =
+  | { kind: "comment"; commentId: string; nonce: number }
+  | {
+      kind: "line";
+      filePath: string;
+      startLine: number;
+      endLine: number;
+      quote?: string;
+      nonce: number;
+    };
+
 export interface DocumentEditorProps {
   filePath: string;
   baseContent: string;
   content: string;
   comments: CommentItem[];
   activeCommentId: string | null;
-  jumpRequest: { commentId: string; nonce: number } | null;
+  jumpRequest: EditorJumpRequest | null;
   theme: "dark" | "light";
   onChangeContent: (filePath: string, nextContent: string) => void;
   onSyncAnchors: (
@@ -621,13 +632,18 @@ export function DocumentEditor({
     });
   }, [spanCommentsForFile, activeCommentId, showMyDiff]);
 
-  // Handle jump-to-comment requests
+  // Handle jump-to-comment and jump-to-line requests
   useEffect(() => {
     if (!jumpRequest) return;
     if (lastHandledJumpNonceRef.current === jumpRequest.nonce) return;
 
-    const target = comments.find((c) => c.id === jumpRequest.commentId && c.filePath === filePath);
-    if (!target) return;
+    let targetComment: CommentItem | undefined;
+    if (jumpRequest.kind === "comment") {
+      targetComment = comments.find((c) => c.id === jumpRequest.commentId && c.filePath === filePath);
+      if (!targetComment) return;
+    } else if (jumpRequest.filePath !== filePath) {
+      return;
+    }
 
     if (showMyDiff) {
       setShowMyDiff(false);
@@ -640,15 +656,38 @@ export function DocumentEditor({
     const docText = view.state.doc.toString();
     let from = 0;
     let to = 0;
-    if (target.anchor.kind === "span" && target.anchor.from != null && target.anchor.to != null) {
-      const clamped = clampSpan(docText, target.anchor.from, target.anchor.to);
-      from = clamped.from;
-      to = clamped.to;
-    } else {
-      const lineNumber = Math.max(1, Math.min(target.anchor.startLine, view.state.doc.lines));
-      const line = view.state.doc.line(lineNumber);
-      from = line.from;
-      to = line.to;
+    if (jumpRequest.kind === "comment" && targetComment) {
+      if (
+        targetComment.anchor.kind === "span" &&
+        targetComment.anchor.from != null &&
+        targetComment.anchor.to != null
+      ) {
+        const clamped = clampSpan(docText, targetComment.anchor.from, targetComment.anchor.to);
+        from = clamped.from;
+        to = clamped.to;
+      } else {
+        const lineNumber = Math.max(1, Math.min(targetComment.anchor.startLine, view.state.doc.lines));
+        const line = view.state.doc.line(lineNumber);
+        from = line.from;
+        to = line.to;
+      }
+    } else if (jumpRequest.kind === "line") {
+      const startLine = Math.max(1, Math.min(jumpRequest.startLine, view.state.doc.lines));
+      const endLine = Math.max(startLine, Math.min(jumpRequest.endLine, view.state.doc.lines));
+      const approxFrom = view.state.doc.line(startLine).from;
+      const trimmedQuote = jumpRequest.quote?.trim();
+      const matched =
+        trimmedQuote && trimmedQuote.length > 0
+          ? findNearestQuoteSpan(docText, jumpRequest.quote!, approxFrom) ??
+            findNearestQuoteSpan(docText, trimmedQuote, approxFrom)
+          : null;
+      if (matched) {
+        from = matched.from;
+        to = matched.to;
+      } else {
+        from = approxFrom;
+        to = view.state.doc.line(endLine).to;
+      }
     }
 
     lastHandledJumpNonceRef.current = jumpRequest.nonce;
