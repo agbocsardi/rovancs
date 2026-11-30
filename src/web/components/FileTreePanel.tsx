@@ -25,6 +25,7 @@ export interface FileTreePanelProps {
   collapsed: boolean;
   onCollapse: () => void;
   width: number;
+  isOverlay?: boolean;
 }
 
 function toPierreGitStatus(status: FileChangeStatus): GitStatus | null {
@@ -58,6 +59,7 @@ export function FileTreePanel({
   collapsed,
   onCollapse,
   width,
+  isOverlay = false,
 }: FileTreePanelProps) {
   const [searchText, setSearchText] = useState("");
 
@@ -232,14 +234,14 @@ export function FileTreePanel({
 
   return (
     <aside
-      className="tx-sidebar tx-sidebar-left"
-      style={{ width }}
+      className={`tx-sidebar tx-sidebar-left ${isOverlay ? "is-overlay" : ""}`}
+      style={isOverlay ? undefined : { width }}
       aria-label="Workspace files"
     >
       <div className="tx-sidebar-header">
         <div className="tx-sidebar-title-group">
           <span className="tx-sidebar-title">
-            {mode === "review" && !reviewShowAllFiles ? "Changed files" : "Files"}
+            {mode === "review" && !reviewShowAllFiles ? "Changed" : "Files"}
           </span>
           <span className="tx-pill-count" title={`${entries.length} files`}>
             {entries.length}
@@ -293,6 +295,7 @@ export function FileTreePanel({
           onChange={(e) => setSearchText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Escape" && searchText) {
+              e.preventDefault();
               setSearchText("");
               e.stopPropagation();
             }

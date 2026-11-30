@@ -31,6 +31,7 @@ import {
 } from "./history.js";
 import { archiveSession } from "./archive.js";
 import { buildSessionResult } from "./report.js";
+import { readCustomThemeCss } from "./theme.js";
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024; // 20 MB
 
@@ -1097,6 +1098,17 @@ export async function startSessionServer(
 
       if (pathname.startsWith("/api/")) {
         sendError(res, 404, `Unknown API route: ${method} ${pathname}`);
+        return;
+      }
+
+      if ((method === "GET" || method === "HEAD") && pathname === "/theme.css") {
+        const { css } = await readCustomThemeCss();
+        res.writeHead(200, {
+          "Content-Type": "text/css; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Content-Length": Buffer.byteLength(css, "utf8"),
+        });
+        res.end(method === "HEAD" ? undefined : css);
         return;
       }
 

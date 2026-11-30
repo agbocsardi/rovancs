@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   CommentAnchor,
   CommentItem,
@@ -32,6 +32,7 @@ import { DocumentEditor } from "./components/DocumentEditor.js";
 import { DiffReview } from "./components/DiffReview.js";
 import { CommentsPanel } from "./components/CommentsPanel.js";
 import { FinishSummary } from "./components/FinishSummary.js";
+import { HelpOverlay } from "./components/HelpOverlay.js";
 
 function getInitialTheme(): "dark" | "light" {
   try {
@@ -77,13 +78,39 @@ function getInitialAutoClose(): boolean {
   return true;
 }
 
-const LEFT_DEFAULT_WIDTH = 250;
+const LEFT_DEFAULT_WIDTH = 180;
 const LEFT_MIN_WIDTH = 180;
 const LEFT_MAX_WIDTH = 520;
-const RIGHT_DEFAULT_WIDTH = 320;
+const RIGHT_DEFAULT_WIDTH = 240;
 const RIGHT_MIN_WIDTH = 240;
 const RIGHT_MAX_WIDTH = 600;
 const CENTER_MIN_WIDTH = 320;
+const NARROW_OVERLAY_MAX_WIDTH = 920;
+
+function getViewportWidth(): number {
+  return typeof window !== "undefined" ? window.innerWidth : 1280;
+}
+
+function isTypingElement(node: EventTarget | null): boolean {
+  if (!(node instanceof HTMLElement)) return false;
+  const tag = node.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (node.isContentEditable) return true;
+  if (node.closest(".cm-editor, [contenteditable='true'], [contenteditable='']") != null) {
+    return true;
+  }
+  return false;
+}
+
+function isTypingKeyboardEvent(e: KeyboardEvent): boolean {
+  if (isTypingElement(e.target)) return true;
+  if (typeof e.composedPath === "function") {
+    for (const item of e.composedPath()) {
+      if (isTypingElement(item)) return true;
+    }
+  }
+  return false;
+}
 
 function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
   try {
@@ -112,14 +139,24 @@ export function App() {
   const [codeFont, setCodeFont] = useState<CodeFontId>(getInitialCodeFont);
   const [autoClose, setAutoClose] = useState<boolean>(getInitialAutoClose);
   const [autoCloseBlocked, setAutoCloseBlocked] = useState(false);
-  const [autoClosePending, setAutoClosePending] = useState(false);
+  const [autoCloseCountdown, setAutoCloseCountdown] = useState<number | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number>(getViewportWidth);
+  const isOverlayMode = viewportWidth <= NARROW_OVERLAY_MAX_WIDTH;
+
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [appearancePos, setAppearancePos] = useState<{ top: number; left: number; width: number } | null>(
+    null,
+  );
+  const [helpOpen, setHelpOpen] = useState(false);
 
   const [session, setSession] = useState<SessionInitPayload | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
 
   const [mode, setMode] = useState<SessionMode>("edit");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => getViewportWidth() < 1040);
+  const [rightCollapsed, setRightCollapsed] = useState<boolean>(
+    () => getViewportWidth() <= NARROW_OVERLAY_MAX_WIDTH,
+  );
   const [leftWidth, setLeftWidth] = useState<number>(() =>
     readStoredWidth("rovancs.leftWidth", LEFT_DEFAULT_WIDTH, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH),
   );
@@ -128,8 +165,11 @@ export function App() {
   );
   const [draggingSide, setDraggingSide] = useState<"left" | "right" | null>(null);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const appearanceAnchorRef = useRef<HTMLDivElement | null>(null);
+  const appearanceBtnRef = useRef<HTMLButtonElement | null>(null);
   const activeResizeCleanupRef = useRef<(() => void) | null>(null);
-  const autoCloseTimersRef = useRef<number[]>([]);
+  const autoCloseBlockedTimerRef = useRef<number | null>(null);
+  const prevOverlayRef = useRef(isOverlayMode);
 
   // Loaded files & in-memory drafts (LF-normalized internally; original EOLs tracked in fileEolRef)
   const [baseContents, setBaseContents] = useState<Map<string, string>>(() => new Map());
@@ -217,19 +257,94 @@ export function App() {
     }
   }, [autoClose]);
 
-  // Clean up any active resize drag or pending close timers on unmount
+  const clearAutoCloseBlockedTimer = useCallback(() => {
+    if (autoCloseBlockedTimerRef.current !== null) {
+      window.clearTimeout(autoCloseBlockedTimerRef.current);
+      autoCloseBlockedTimerRef.current = null;
+    }
+  }, []);
+
+  // Track viewport width for narrow-window overlay drawer behavior
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Auto-collapse sidebars when resizing from docked layout into narrow overlay mode
+  useEffect(() => {
+    if (!prevOverlayRef.current && isOverlayMode) {
+      setSidebarCollapsed(true);
+      setRightCollapsed(true);
+    }
+    prevOverlayRef.current = isOverlayMode;
+  }, [isOverlayMode]);
+
+  // Live 3 -> 2 -> 1 auto-close countdown after finishing or cancelling a session
+  useEffect(() => {
+    if (autoCloseCountdown === null) return;
+    const timer = window.setTimeout(() => {
+      if (autoCloseCountdown <= 1) {
+        setAutoCloseCountdown(null);
+        window.close();
+        clearAutoCloseBlockedTimer();
+        autoCloseBlockedTimerRef.current = window.setTimeout(() => {
+          autoCloseBlockedTimerRef.current = null;
+          if (!window.closed) {
+            setAutoCloseBlocked(true);
+          }
+        }, 200);
+      } else {
+        setAutoCloseCountdown(autoCloseCountdown - 1);
+      }
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [autoCloseCountdown, clearAutoCloseBlockedTimer]);
+
+  // Keep Appearance popover anchored inside the viewport
+  useLayoutEffect(() => {
+    if (!appearanceOpen) return;
+    const updatePosition = () => {
+      const btn = appearanceBtnRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const width = Math.min(228, Math.max(180, window.innerWidth - 16));
+      const top = Math.min(window.innerHeight - 16, rect.bottom + 6);
+      const preferredLeft = rect.right - width;
+      const left = Math.max(8, Math.min(window.innerWidth - width - 8, preferredLeft));
+      setAppearancePos({ top, left, width });
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    return () => window.removeEventListener("resize", updatePosition);
+  }, [appearanceOpen]);
+
+  // Close Appearance popover on outside click
+  useEffect(() => {
+    if (!appearanceOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const anchor = appearanceAnchorRef.current;
+      if (!anchor) return;
+      const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+      if (path.includes(anchor) || (e.target instanceof Node && anchor.contains(e.target))) {
+        return;
+      }
+      setAppearanceOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [appearanceOpen]);
+
+  // Clean up any active resize drag or pending timers on unmount
   useEffect(() => {
     return () => {
       activeResizeCleanupRef.current?.();
       if (savedToastTimerRef.current !== null) {
         window.clearTimeout(savedToastTimerRef.current);
       }
-      for (const id of autoCloseTimersRef.current) {
-        window.clearTimeout(id);
-      }
-      autoCloseTimersRef.current = [];
+      clearAutoCloseBlockedTimer();
     };
-  }, []);
+  }, [clearAutoCloseBlockedTimer]);
 
   // Clamp sidebar widths against viewport width so center pane never collapses
   const clampSidebarWidth = useCallback(
@@ -253,8 +368,9 @@ export function App() {
     [sidebarCollapsed, rightCollapsed],
   );
 
-  // Re-clamp widths on window resize, initial mount, or sidebar visibility change
+  // Re-clamp widths on window resize, initial mount, or sidebar visibility change (docked mode only)
   useEffect(() => {
+    if (isOverlayMode) return;
     const syncToViewport = () => {
       const containerWidth = workspaceRef.current?.clientWidth ?? window.innerWidth;
       const curLeft = sidebarCollapsed ? 0 : leftWidthRef.current;
@@ -285,7 +401,7 @@ export function App() {
     syncToViewport();
     window.addEventListener("resize", syncToViewport);
     return () => window.removeEventListener("resize", syncToViewport);
-  }, [clampSidebarWidth, sidebarCollapsed, rightCollapsed, Boolean(session)]);
+  }, [clampSidebarWidth, sidebarCollapsed, rightCollapsed, isOverlayMode, Boolean(session)]);
 
   const startResize = useCallback(
     (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
@@ -810,6 +926,9 @@ export function App() {
     (comment: CommentItem) => {
       setActiveCommentId(comment.id);
       setSelectedFile(comment.filePath);
+      if (isOverlayMode) {
+        setRightCollapsed(true);
+      }
       if (comment.anchor.kind === "span") {
         pendingJumpRef.current = null;
         setMode("edit");
@@ -849,7 +968,7 @@ export function App() {
         }
       }
     },
-    [session?.isGitRepo, mode, fromRev, toRev, enterReviewMode],
+    [session?.isGitRepo, mode, fromRev, toRev, enterReviewMode, isOverlayMode],
   );
 
   const handleEditCurrentFromReview = useCallback((filePath: string) => {
@@ -935,7 +1054,7 @@ export function App() {
 
       if (action === "cancel" && hasSavedToDisk) {
         const ok = window.confirm(
-          "Cancel session and revert changes saved during this session? (Use 'Save & Done' if you want to keep your saved edits on disk.)",
+          "Cancel session and revert changes saved during this session? (Use 'Done' if you want to keep your saved edits on disk.)",
         );
         if (!ok) return;
       }
@@ -950,7 +1069,7 @@ export function App() {
             ? `${comments.length} annotation${comments.length === 1 ? "" : "s"}`
             : "your general note";
         const ok = window.confirm(
-          `Save & Finish without sending ${countLabel} to the agent?\n\nChoose "Save & Send to Agent" if you want the agent to act on your notes.`,
+          `Save and finish without sending ${countLabel} to the agent?\n\nChoose "Send" if you want the agent to act on your notes.`,
         );
         if (!ok) return;
       }
@@ -986,21 +1105,13 @@ export function App() {
         });
 
         sessionCompletedRef.current = true;
+        setHelpOpen(false);
+        setAppearanceOpen(false);
         setSessionResult(response.result);
 
         if (autoClose) {
-          setAutoClosePending(true);
-          const t1 = window.setTimeout(() => {
-            setAutoClosePending(false);
-            window.close();
-            const t2 = window.setTimeout(() => {
-              if (!window.closed) {
-                setAutoCloseBlocked(true);
-              }
-            }, 200);
-            autoCloseTimersRef.current.push(t2);
-          }, 3000);
-          autoCloseTimersRef.current.push(t1);
+          setAutoCloseBlocked(false);
+          setAutoCloseCountdown(3);
         }
       } catch (err: unknown) {
         setSubmitError(err instanceof Error ? err.message : String(err));
@@ -1011,7 +1122,7 @@ export function App() {
     [submitting, saving, sessionResult, session?.noWrite, hasSavedToDisk, comments, generalNote, autoClose, toWireContent],
   );
 
-  // Global Cmd+S to save drafts to disk, Cmd+Enter to Save & Send to Agent
+  // Global keyboard shortcuts: Cmd+S, Cmd+Enter, ? (help), Esc (dismiss overlays/drawers)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "s") {
@@ -1020,6 +1131,7 @@ export function App() {
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        if (helpOpen) return;
         const target = e.target as HTMLElement | null;
         if (
           target &&
@@ -1031,11 +1143,64 @@ export function App() {
         }
         e.preventDefault();
         void handleFinish("finish");
+        return;
+      }
+      if (
+        Boolean(session) &&
+        !sessionResult &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key === "?" &&
+        !isTypingKeyboardEvent(e)
+      ) {
+        e.preventDefault();
+        setAppearanceOpen(false);
+        setHelpOpen((open) => !open);
+        return;
+      }
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        if (helpOpen) {
+          e.preventDefault();
+          setHelpOpen(false);
+          return;
+        }
+        if (appearanceOpen) {
+          e.preventDefault();
+          setAppearanceOpen(false);
+          return;
+        }
+        if (isOverlayMode && (!sidebarCollapsed || !rightCollapsed)) {
+          e.preventDefault();
+          setSidebarCollapsed(true);
+          setRightCollapsed(true);
+        }
       }
     };
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      if (helpOpen && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setHelpOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onCaptureKeyDown, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSaveToDisk, handleFinish]);
+    return () => {
+      window.removeEventListener("keydown", onCaptureKeyDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [
+    handleSaveToDisk,
+    handleFinish,
+    session,
+    sessionResult,
+    helpOpen,
+    appearanceOpen,
+    isOverlayMode,
+    sidebarCollapsed,
+    rightCollapsed,
+  ]);
 
   // Tree entries to display depending on mode & toggle
   const sidebarEntries = useMemo<TreeFileEntry[]>(() => {
@@ -1046,20 +1211,56 @@ export function App() {
     return effectiveReviewEntries;
   }, [session, mode, reviewShowAllFiles, effectiveReviewEntries]);
 
-  const handleSelectCommentFromSurface = useCallback((commentId: string | null) => {
-    setActiveCommentId(commentId);
-    if (commentId) {
-      setRightCollapsed(false);
+  const openLeftSidebar = useCallback(() => {
+    setSidebarCollapsed(false);
+    if (isOverlayMode) {
+      setRightCollapsed(true);
     }
-  }, []);
+  }, [isOverlayMode]);
+
+  const openRightSidebar = useCallback(() => {
+    setRightCollapsed(false);
+    if (isOverlayMode) {
+      setSidebarCollapsed(true);
+    }
+  }, [isOverlayMode]);
+
+  const handleSelectFile = useCallback(
+    (path: string) => {
+      setSelectedFile(path);
+      if (isOverlayMode) {
+        setSidebarCollapsed(true);
+      }
+    },
+    [isOverlayMode],
+  );
+
+  const handleSelectCommentFromSurface = useCallback(
+    (commentId: string | null) => {
+      setActiveCommentId(commentId);
+      if (commentId) {
+        openRightSidebar();
+      }
+    },
+    [openRightSidebar],
+  );
 
   const handleCancelAutoClose = useCallback(() => {
-    for (const id of autoCloseTimersRef.current) {
-      window.clearTimeout(id);
-    }
-    autoCloseTimersRef.current = [];
-    setAutoClosePending(false);
-  }, []);
+    setAutoCloseCountdown(null);
+    clearAutoCloseBlockedTimer();
+  }, [clearAutoCloseBlockedTimer]);
+
+  const handleToggleAutoClose = useCallback(
+    (next: boolean) => {
+      setAutoClose(next);
+      if (!next) {
+        setAutoCloseCountdown(null);
+        clearAutoCloseBlockedTimer();
+        setAutoCloseBlocked(false);
+      }
+    },
+    [clearAutoCloseBlockedTimer],
+  );
 
   if (sessionError) {
     return (
@@ -1091,6 +1292,8 @@ export function App() {
       ? `Expand annotations panel (${comments.length} ${comments.length === 1 ? "annotation" : "annotations"})`
       : "Expand annotations panel";
 
+  const hasOpenOverlayDrawer = isOverlayMode && (!sidebarCollapsed || !rightCollapsed);
+
   return (
     <div className="tx-shell">
       <header className="tx-topbar">
@@ -1099,7 +1302,7 @@ export function App() {
             <button
               type="button"
               className="tx-icon-btn"
-              onClick={() => setSidebarCollapsed(false)}
+              onClick={openLeftSidebar}
               title="Expand file sidebar"
               aria-label="Expand file sidebar"
             >
@@ -1116,7 +1319,45 @@ export function App() {
           )}
           <div className="tx-brand">
             <span className="tx-brand-mark" aria-hidden="true">
-              §
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="22"
+                height="22"
+                viewBox="0 0 64 64"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect width="64" height="64" rx="14" fill="#164A33" />
+                <rect
+                  x="2"
+                  y="2"
+                  width="60"
+                  height="60"
+                  rx="12"
+                  stroke="#57C288"
+                  strokeOpacity="0.3"
+                  strokeWidth="1.5"
+                />
+                <path
+                  d="M14 21.5H23.5V26.2C26 21.6 29.8 19 34.2 19C36.7 19 38.4 20.3 38.4 22.6C38.4 24.8 36.7 26.2 34.6 26.2C32.7 26.2 31.8 25 30.2 25C27.1 25 24.2 27.9 24.2 33.4V41.5H28.5V45.5H14V41.5H17.5V25.5H14V21.5Z"
+                  fill="#F5F3EC"
+                />
+                <path
+                  d="M40.5 18.5L45.5 13.5M45 23.5L50 18.5"
+                  stroke="#6ED39B"
+                  strokeWidth="3.8"
+                  strokeLinecap="round"
+                />
+                <line
+                  x1="14"
+                  y1="52.3"
+                  x2="50"
+                  y2="52.3"
+                  stroke="#E06D4F"
+                  strokeWidth="3.8"
+                  strokeLinecap="round"
+                />
+              </svg>
             </span>
             <span className="tx-brand-name">rovancs</span>
           </div>
@@ -1159,52 +1400,99 @@ export function App() {
               {submitError}
             </span>
           )}
-          <div className="tx-font-picker" title="Editor & diff monospace typeface">
-            <label className="tx-sr-only" htmlFor="tx-code-font-select">
-              Code typeface
-            </label>
-            <select
-              id="tx-code-font-select"
-              className="tx-select tx-font-select"
-              value={codeFont}
-              onChange={(e) => setCodeFont(e.target.value as CodeFontId)}
-              aria-label="Code typeface"
+
+          <div className="tx-popover-anchor" ref={appearanceAnchorRef}>
+            <button
+              ref={appearanceBtnRef}
+              type="button"
+              className={`tx-icon-btn tx-appearance-btn ${appearanceOpen ? "is-active" : ""}`}
+              onClick={() => {
+                setHelpOpen(false);
+                setAppearanceOpen((open) => !open);
+              }}
+              title="Appearance (theme & typeface)"
+              aria-label="Appearance"
+              aria-haspopup="dialog"
+              aria-expanded={appearanceOpen}
             >
-              {CODE_FONT_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+              Aa
+            </button>
+            {appearanceOpen && (
+              <div
+                className="tx-appearance-popover"
+                role="dialog"
+                aria-label="Appearance settings"
+                style={
+                  appearancePos
+                    ? {
+                        top: appearancePos.top,
+                        left: appearancePos.left,
+                        width: appearancePos.width,
+                      }
+                    : undefined
+                }
+              >
+                <div className="tx-popover-section">
+                  <span className="tx-popover-label">Theme</span>
+                  <div className="tx-segmented tx-popover-segmented" role="group" aria-label="Theme">
+                    <button
+                      type="button"
+                      className={`tx-seg-btn ${theme === "dark" ? "is-active" : ""}`}
+                      onClick={() => setTheme("dark")}
+                      aria-pressed={theme === "dark"}
+                    >
+                      Dark
+                    </button>
+                    <button
+                      type="button"
+                      className={`tx-seg-btn ${theme === "light" ? "is-active" : ""}`}
+                      onClick={() => setTheme("light")}
+                      aria-pressed={theme === "light"}
+                    >
+                      Light
+                    </button>
+                  </div>
+                </div>
+
+                <div className="tx-popover-section">
+                  <span className="tx-popover-label">Code typeface</span>
+                  <div className="tx-font-option-list" role="radiogroup" aria-label="Code typeface">
+                    {CODE_FONT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={codeFont === opt.id}
+                        className={`tx-font-option ${codeFont === opt.id ? "is-active" : ""}`}
+                        data-font-preview={opt.id}
+                        onClick={() => setCodeFont(opt.id)}
+                      >
+                        <span>{opt.label}</span>
+                        {codeFont === opt.id && (
+                          <span className="tx-font-option-check" aria-hidden="true">
+                            ✓
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
+
           <button
             type="button"
-            className="tx-icon-btn tx-theme-btn"
-            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
-            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+            className={`tx-icon-btn tx-help-btn ${helpOpen ? "is-active" : ""}`}
+            onClick={() => {
+              setAppearanceOpen(false);
+              setHelpOpen((open) => !open);
+            }}
+            title="Help & shortcuts (?)"
+            aria-label="Help & shortcuts"
+            aria-expanded={helpOpen}
           >
-            {theme === "dark" ? (
-              <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-                <circle cx="8" cy="8" r="3.2" stroke="currentColor" strokeWidth="1.4" />
-                <path
-                  d="M8 1.5V3M8 13V14.5M1.5 8H3M13 8H14.5M3.4 3.4L4.5 4.5M11.5 11.5L12.6 12.6M12.6 3.4L11.5 4.5M4.5 11.5L3.4 12.6"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  strokeLinecap="round"
-                />
-              </svg>
-            ) : (
-              <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-                <path
-                  d="M13.2 10.2A5.5 5.5 0 015.8 2.8a5.5 5.5 0 107.4 7.4z"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            )}
+            ?
           </button>
 
           <button
@@ -1247,7 +1535,7 @@ export function App() {
               onClick={() => void handleFinish("save_only")}
               title="Save edits to disk and end the session without requesting another agent turn"
             >
-              {submittingAction === "save_only" ? "Saving…" : "Save & Done"}
+              {submittingAction === "save_only" ? "Saving…" : "Done"}
             </button>
           )}
           <button
@@ -1261,17 +1549,13 @@ export function App() {
                 : "Save edits to disk and send diffs + annotations to the agent (⌘↵)"
             }
           >
-            {submittingAction === "finish"
-              ? "Sending…"
-              : session.noWrite
-                ? "Finish & Send to Agent"
-                : "Save & Send to Agent"}
+            {submittingAction === "finish" ? "Sending…" : "Send"}
           </button>
           {rightCollapsed && (
             <button
               type="button"
               className={comments.length > 0 ? "tx-icon-btn tx-icon-btn-badged" : "tx-icon-btn"}
-              onClick={() => setRightCollapsed(false)}
+              onClick={openRightSidebar}
               title={expandAnnotationsLabel}
               aria-label={expandAnnotationsLabel}
             >
@@ -1295,6 +1579,17 @@ export function App() {
       </header>
 
       <div className="tx-workspace" ref={workspaceRef}>
+        {hasOpenOverlayDrawer && (
+          <div
+            className="tx-drawer-backdrop"
+            onClick={() => {
+              setSidebarCollapsed(true);
+              setRightCollapsed(true);
+            }}
+            aria-hidden="true"
+          />
+        )}
+
         <FileTreePanel
           mode={mode}
           entries={sidebarEntries}
@@ -1303,14 +1598,15 @@ export function App() {
           commentCounts={commentCounts}
           reviewShowAllFiles={reviewShowAllFiles}
           onToggleReviewShowAllFiles={setReviewShowAllFiles}
-          onSelectFile={(path) => setSelectedFile(path)}
+          onSelectFile={handleSelectFile}
           theme={theme}
           collapsed={sidebarCollapsed}
           onCollapse={() => setSidebarCollapsed(true)}
           width={leftWidth}
+          isOverlay={isOverlayMode}
         />
 
-        {!sidebarCollapsed && (
+        {!sidebarCollapsed && !isOverlayMode && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -1326,10 +1622,8 @@ export function App() {
           {mode === "edit" ? (
             !selectedFile ? (
               <div className="tx-empty-state">
-                <p className="tx-empty-title">Select a file to begin editing</p>
-                <p className="tx-empty-sub">
-                  Choose any file from the left sidebar to edit prose, LaTeX, Markdown, or code.
-                </p>
+                <p className="tx-empty-title">No file selected</p>
+                <p className="tx-empty-sub">Choose a file from the sidebar.</p>
               </div>
             ) : activeFileError && activeDraft === undefined ? (
               <div className="tx-empty-state">
@@ -1389,7 +1683,7 @@ export function App() {
           )}
         </main>
 
-        {!rightCollapsed && (
+        {!rightCollapsed && !isOverlayMode && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -1411,21 +1705,24 @@ export function App() {
           onJumpToComment={handleJumpToComment}
           onUpdateComment={handleUpdateComment}
           onDeleteComment={handleDeleteComment}
-          autoClose={autoClose}
-          onToggleAutoClose={setAutoClose}
           collapsed={rightCollapsed}
           onCollapse={() => setRightCollapsed(true)}
           width={rightWidth}
+          isOverlay={isOverlayMode}
         />
       </div>
+
+      {helpOpen && !sessionResult && <HelpOverlay onClose={() => setHelpOpen(false)} />}
 
       {sessionResult && (
         <FinishSummary
           result={sessionResult}
           noWrite={session.noWrite}
           revertedSavedFiles={sessionResult.action === "cancel" && hasSavedToDisk}
-          autoClosePending={autoClosePending}
+          autoClose={autoClose}
+          autoCloseCountdown={autoCloseCountdown}
           autoCloseBlocked={autoCloseBlocked}
+          onToggleAutoClose={handleToggleAutoClose}
           onCancelAutoClose={handleCancelAutoClose}
         />
       )}

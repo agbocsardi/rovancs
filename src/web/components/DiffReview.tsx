@@ -37,6 +37,21 @@ interface DiffAnnotationMeta {
   side: "additions" | "deletions";
 }
 
+function formatCompactRev(revId: string, revisions: RevisionRef[]): string {
+  if (revId === "working") return "Working";
+  if (revId === "staged") return "Staged";
+  if (revId === "HEAD") return "HEAD";
+  if (revId === "EMPTY") return "Empty";
+  const match = revisions.find((r) => r.id === revId);
+  if (match?.shortHash) return match.shortHash;
+  if (match?.label) {
+    return match.label.length > 16 ? `${match.label.slice(0, 15)}…` : match.label;
+  }
+  return revId.length > 12 ? revId.slice(0, 8) : revId;
+}
+
+const NARROW_DIFF_BREAKPOINT = 900;
+
 export function DiffReview({
   filePath,
   fromRev,
@@ -55,8 +70,17 @@ export function DiffReview({
   onSelectComment,
   onEditCurrent,
 }: DiffReviewProps) {
-  const [diffStyle, setDiffStyle] = useState<"split" | "unified">("split");
-  const [overflowMode, setOverflowMode] = useState<"scroll" | "wrap">("scroll");
+  const [diffStyle, setDiffStyle] = useState<"split" | "unified">(() =>
+    typeof window !== "undefined" && window.innerWidth < NARROW_DIFF_BREAKPOINT
+      ? "unified"
+      : "split",
+  );
+  const manualDiffStyleRef = useRef(false);
+  const [overflowMode, setOverflowMode] = useState<"scroll" | "wrap">("wrap");
+  const [rangeMenuOpen, setRangeMenuOpen] = useState(false);
+  const [rangeMenuPos, setRangeMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const rangeAnchorRef = useRef<HTMLDivElement | null>(null);
+  const rangeBtnRef = useRef<HTMLButtonElement | null>(null);
   const [selectedLines, setSelectedLines] = useState<SelectedLineRange | null>(null);
   const [pendingRange, setPendingRange] = useState<{
     startLine: number;
@@ -65,6 +89,60 @@ export function DiffReview({
   } | null>(null);
   const [composerBody, setComposerBody] = useState("");
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Auto-switch between unified (< 900px) and split (>= 900px) unless manually toggled
+  useEffect(() => {
+    const onResize = () => {
+      if (manualDiffStyleRef.current) return;
+      const nextStyle = window.innerWidth < NARROW_DIFF_BREAKPOINT ? "unified" : "split";
+      setDiffStyle((prev) => (prev === nextStyle ? prev : nextStyle));
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Close range popover on outside click / Escape and clamp to viewport
+  useEffect(() => {
+    if (!rangeMenuOpen) {
+      setRangeMenuPos(null);
+      return;
+    }
+    const updatePosition = () => {
+      const btn = rangeBtnRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const menuWidth = Math.min(280, window.innerWidth - 16);
+      const maxLeft = Math.max(8, window.innerWidth - menuWidth - 8);
+      const left = Math.max(8, Math.min(rect.right - menuWidth, maxLeft));
+      setRangeMenuPos({ top: rect.bottom + 6, left });
+    };
+    updatePosition();
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        rangeAnchorRef.current &&
+        e.target instanceof Node &&
+        !rangeAnchorRef.current.contains(e.target)
+      ) {
+        setRangeMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setRangeMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", updatePosition);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", updatePosition);
+    };
+  }, [rangeMenuOpen]);
 
   // Clear pending selection when switching files or revisions
   useEffect(() => {
@@ -143,15 +221,11 @@ export function DiffReview({
       setSelectedLines({ start: startLine, end: endLine, side, endSide: side });
       setPendingRange({ startLine, endLine, side });
       setComposerBody("");
-      // Inline annotations in @pierre/diffs render when overflow === "scroll"
-      if (overflowMode === "wrap") {
-        setOverflowMode("scroll");
-      }
       requestAnimationFrame(() => {
         composerRef.current?.focus();
       });
     },
-    [filePath, effectiveNewContent, overflowMode],
+    [filePath, effectiveNewContent],
   );
 
   const lineAnnotations = useMemo<DiffLineAnnotation<DiffAnnotationMeta>[]>(() => {
@@ -274,7 +348,17 @@ export function DiffReview({
             ? `L${meta.startLine}`
             : `L${meta.startLine}–L${meta.endLine}`;
         return (
-          <div className="tx-diff-annotation tx-diff-composer">
+          <div
+            className="tx-diff-annotation tx-diff-composer"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setPendingRange(null);
+                setSelectedLines(null);
+              }
+            }}
+          >
             <div className="tx-diff-annotation-head">
               <span className="tx-diff-annotation-badge">
                 Comment on {label} ({meta.side === "deletions" ? "old" : "new"})
@@ -295,22 +379,17 @@ export function DiffReview({
               ref={composerRef}
               className="tx-textarea"
               rows={3}
-              placeholder="Write a review comment for the agent…"
+              placeholder="Add a comment…"
               value={composerBody}
               onChange={(e) => setComposerBody(e.target.value)}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
                   handleSubmitDiffComment();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  setPendingRange(null);
-                  setSelectedLines(null);
                 }
               }}
             />
             <div className="tx-comment-popover-footer">
-              <span className="tx-muted-hint">⌘Enter to save</span>
               <div className="tx-btn-row">
                 <button
                   type="button"
@@ -390,78 +469,29 @@ export function DiffReview({
       ? `${diffData.oldPath} → ${filePath}`
       : filePath;
 
+  const compactRangeLabel = `${formatCompactRev(fromRev, revisions)} → ${formatCompactRev(toRev, revisions)}`;
+
   return (
     <section className="tx-main-pane" aria-label="Diff review">
       <div className="tx-pane-toolbar tx-review-toolbar">
-        <div className="tx-rev-bar">
-          <div className="tx-rev-select-group">
-            <label className="tx-rev-label" htmlFor="tx-from-rev">
-              From
-            </label>
-            <select
-              id="tx-from-rev"
-              className="tx-select"
-              value={fromRev}
-              onChange={(e) => onChangeRevisions(e.target.value, toRev)}
-            >
-              {!hasFromRevOption && (
-                <option value={fromRev}>{fromRev}</option>
+        <div className="tx-pane-file-info">
+          {filePath ? (
+            <>
+              <span className="tx-pane-filepath" title={fileDisplayPath ?? filePath}>
+                {fileDisplayPath}
+              </span>
+              {diffData && (
+                <span className={`tx-status-pill tx-status-${diffData.status}`}>
+                  {diffData.status}
+                </span>
               )}
-              {revisions.map((rev) => (
-                <option key={rev.id} value={rev.id}>
-                  {rev.label}
-                  {rev.shortHash ? ` (${rev.shortHash})` : ""}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <span className="tx-rev-arrow" aria-hidden="true">
-            →
-          </span>
-
-          <div className="tx-rev-select-group">
-            <label className="tx-rev-label" htmlFor="tx-to-rev">
-              To
-            </label>
-            <select
-              id="tx-to-rev"
-              className="tx-select"
-              value={toRev}
-              onChange={(e) => onChangeRevisions(fromRev, e.target.value)}
-            >
-              {!hasToRevOption && (
-                <option value={toRev}>{toRev}</option>
+              {hasUnsavedDraft && !diffData?.isBinary && (
+                <span className="tx-badge tx-badge-accent">Unsaved draft</span>
               )}
-              {revisions.map((rev) => (
-                <option key={rev.id} value={rev.id}>
-                  {rev.label}
-                  {rev.shortHash ? ` (${rev.shortHash})` : ""}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="tx-rev-presets">
-            <button
-              type="button"
-              className="tx-chip-btn"
-              onClick={handlePresetUncommitted}
-              title="Compare HEAD against Working tree"
-            >
-              Uncommitted
-            </button>
-            {hasLastCommitPreset && (
-              <button
-                type="button"
-                className="tx-chip-btn"
-                onClick={handlePresetLastCommit}
-                title="Compare the latest commit against its parent"
-              >
-                Last commit
-              </button>
-            )}
-          </div>
+            </>
+          ) : (
+            <span className="tx-pane-meta">No changed files</span>
+          )}
         </div>
 
         <div className="tx-pane-controls">
@@ -471,24 +501,133 @@ export function DiffReview({
               className="tx-btn tx-btn-primary tx-btn-sm"
               onClick={() => openComposerForSelection(selectedLines)}
             >
-              + Comment on {selectedLines.start === selectedLines.end
+              + Comment{" "}
+              {selectedLines.start === selectedLines.end
                 ? `L${selectedLines.start}`
-                : `L${Math.min(selectedLines.start, selectedLines.end)}–L${Math.max(selectedLines.start, selectedLines.end)}`}
+                : `L${Math.min(selectedLines.start, selectedLines.end)}–${Math.max(selectedLines.start, selectedLines.end)}`}
             </button>
           )}
 
-          <div className="tx-segmented" role="group" aria-label="Diff layout">
+          <div className="tx-popover-anchor" ref={rangeAnchorRef}>
+            <button
+              ref={rangeBtnRef}
+              type="button"
+              className={`tx-chip-btn tx-rev-trigger ${rangeMenuOpen ? "is-active" : ""}`}
+              onClick={() => setRangeMenuOpen((open) => !open)}
+              aria-expanded={rangeMenuOpen}
+              aria-haspopup="dialog"
+              title={`Comparing ${fromRev} → ${toRev}. Click to change revision range.`}
+            >
+              <span className="tx-rev-trigger-label">{compactRangeLabel}</span>
+              <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path
+                  d="M3 4.5L6 7.5L9 4.5"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+
+            {rangeMenuOpen && rangeMenuPos && (
+              <div
+                className="tx-rev-popover"
+                style={{ top: rangeMenuPos.top, left: rangeMenuPos.left }}
+                role="dialog"
+                aria-label="Revision range"
+              >
+                <div className="tx-popover-section">
+                  <label className="tx-popover-label" htmlFor="tx-from-rev">
+                    From
+                  </label>
+                  <select
+                    id="tx-from-rev"
+                    className="tx-select tx-select-full"
+                    value={fromRev}
+                    onChange={(e) => onChangeRevisions(e.target.value, toRev)}
+                  >
+                    {!hasFromRevOption && <option value={fromRev}>{fromRev}</option>}
+                    {revisions.map((rev) => (
+                      <option key={rev.id} value={rev.id}>
+                        {rev.label}
+                        {rev.shortHash ? ` (${rev.shortHash})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="tx-popover-section">
+                  <label className="tx-popover-label" htmlFor="tx-to-rev">
+                    To
+                  </label>
+                  <select
+                    id="tx-to-rev"
+                    className="tx-select tx-select-full"
+                    value={toRev}
+                    onChange={(e) => onChangeRevisions(fromRev, e.target.value)}
+                  >
+                    {!hasToRevOption && <option value={toRev}>{toRev}</option>}
+                    {revisions.map((rev) => (
+                      <option key={rev.id} value={rev.id}>
+                        {rev.label}
+                        {rev.shortHash ? ` (${rev.shortHash})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="tx-popover-section">
+                  <span className="tx-popover-label">Presets</span>
+                  <div className="tx-rev-popover-presets">
+                    <button
+                      type="button"
+                      className="tx-chip-btn"
+                      onClick={() => {
+                        handlePresetUncommitted();
+                        setRangeMenuOpen(false);
+                      }}
+                      title="Compare HEAD against Working tree"
+                    >
+                      Uncommitted
+                    </button>
+                    {hasLastCommitPreset && (
+                      <button
+                        type="button"
+                        className="tx-chip-btn"
+                        onClick={() => {
+                          handlePresetLastCommit();
+                          setRangeMenuOpen(false);
+                        }}
+                        title="Compare the latest commit against its parent"
+                      >
+                        Last commit
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="tx-segmented tx-segmented-sm" role="group" aria-label="Diff layout">
             <button
               type="button"
               className={`tx-seg-btn ${diffStyle === "split" ? "is-active" : ""}`}
-              onClick={() => setDiffStyle("split")}
+              onClick={() => {
+                manualDiffStyleRef.current = true;
+                setDiffStyle("split");
+              }}
             >
               Split
             </button>
             <button
               type="button"
               className={`tx-seg-btn ${diffStyle === "unified" ? "is-active" : ""}`}
-              onClick={() => setDiffStyle("unified")}
+              onClick={() => {
+                manualDiffStyleRef.current = true;
+                setDiffStyle("unified");
+              }}
             >
               Unified
             </button>
@@ -498,9 +637,9 @@ export function DiffReview({
             type="button"
             className={`tx-chip-btn ${overflowMode === "wrap" ? "is-active" : ""}`}
             onClick={() => setOverflowMode((m) => (m === "scroll" ? "wrap" : "scroll"))}
-            title="Toggle soft line wrapping (note: inline diff annotations require horizontal scroll mode)"
+            title="Toggle soft line wrapping"
           >
-            {overflowMode === "wrap" ? "Wrapped" : "Wrap"}
+            Wrap
           </button>
 
           {filePath && (
@@ -517,43 +656,21 @@ export function DiffReview({
                     : "Open the current working version of this file in the editor"
               }
             >
-              Edit current
+              Edit
             </button>
           )}
         </div>
       </div>
 
-      {filePath && (
-        <div className="tx-review-filebar">
-          <span className="tx-pane-filepath" title={fileDisplayPath ?? filePath}>
-            {fileDisplayPath}
-          </span>
-          {diffData && (
-            <span className={`tx-status-pill tx-status-${diffData.status}`}>
-              {diffData.status}
-            </span>
-          )}
-          {hasUnsavedDraft && !diffData?.isBinary && (
-            <span className="tx-badge tx-badge-accent">Includes your unsaved draft</span>
-          )}
-          <span className="tx-muted-hint tx-review-tip">
-            Hover a line gutter &amp; click + (or select lines) to comment
-          </span>
-        </div>
-      )}
-
       <div className="tx-diff-scroll">
         {!filePath ? (
           <div className="tx-empty-state">
-            <p className="tx-empty-title">No changed files in this range</p>
-            <p className="tx-empty-sub">
-              Switch revision endpoints above or toggle &ldquo;All&rdquo; in the sidebar to inspect
-              other files.
-            </p>
+            <p className="tx-empty-title">No changed files</p>
+            <p className="tx-empty-sub">Pick another range or view all files.</p>
           </div>
         ) : diffLoading ? (
           <div className="tx-empty-state">
-            <p className="tx-empty-sub">Loading diff for {filePath}…</p>
+            <p className="tx-empty-sub">Loading diff…</p>
           </div>
         ) : diffError ? (
           <div className="tx-empty-state">
@@ -564,23 +681,21 @@ export function DiffReview({
           <div className="tx-empty-state">
             <p className="tx-empty-title">Binary file</p>
             <p className="tx-empty-sub">
-              Binary file — cannot display plain-text diff for <code>{filePath}</code>.
+              No text diff for <code>{filePath}</code>.
             </p>
           </div>
         ) : !diffData || (effectiveOldContent === null && effectiveNewContent === null) ? (
           <div className="tx-empty-state">
             <p className="tx-empty-title">File absent in both revisions</p>
             <p className="tx-empty-sub">
-              <code>{filePath}</code> does not exist in either <code>{fromRev}</code> or{" "}
-              <code>{toRev}</code>.
+              Not in <code>{fromRev}</code> or <code>{toRev}</code>.
             </p>
           </div>
         ) : isIdentical ? (
           <div className="tx-empty-state">
             <p className="tx-empty-title">No differences</p>
             <p className="tx-empty-sub">
-              <code>{filePath}</code> is identical between <code>{fromRev}</code> and{" "}
-              <code>{toRev}</code>.
+              Unchanged between <code>{fromRev}</code> and <code>{toRev}</code>.
             </p>
             <button
               type="button"

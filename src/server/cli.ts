@@ -19,6 +19,14 @@ import {
 import { detectGitTopLevel } from "./history.js";
 import { startMcpServer } from "./mcp.js";
 import { startSessionServer } from "./server.js";
+import {
+  formatThemeGuide,
+  formatThemeStatus,
+  getThemeStatus,
+  initCustomThemeFile,
+  resetCustomThemeFile,
+  resolveThemePath,
+} from "./theme.js";
 
 interface ParsedCli {
   command:
@@ -52,6 +60,7 @@ Usage:
   rovancs edit [files...]           Open files in edit mode
   rovancs review [files...]         Open diff review mode
   rovancs archive <subcommand>      Inspect, digest, or export archived sessions
+  rovancs theme <subcommand>        Inspect, initialize, or reset custom theme CSS
   rovancs setup [options]           Install skill + configure MCP for detected agents
   rovancs mcp                       Start the MCP stdio server
   rovancs install-skill [options]   Install the bundled agent skill only
@@ -76,6 +85,13 @@ Archive subcommands (run 'rovancs archive --help' for all options):
   rovancs archive list              List recent archived sessions
   rovancs archive digest            Markdown digest of edits & comments for rule mining
   rovancs archive export            Export JSONL sessions or flattened edit/comment pairs
+
+Theme subcommands (run 'rovancs theme --help' for details):
+  rovancs theme status              Show active theme.css path and status
+  rovancs theme path                Print resolved theme.css path
+  rovancs theme init [--force]      Create commented starter theme.css template
+  rovancs theme guide               Print CSS token & selector reference
+  rovancs theme reset               Remove custom theme.css
 
 Setup & install-skill options:
   --pi                Configure Pi MCP (~/.pi/agent/mcp.json)
@@ -104,6 +120,23 @@ Filters:
   --limit <n>           Maximum number of most-recent sessions (default: 30 for list/digest)
   --format <fmt>        Export format: jsonl (default) | pairs
   -h, --help            Show this help message
+`;
+
+const THEME_HELP_TEXT = `rovancs theme — inspect, initialize, or reset custom theme CSS
+
+Usage:
+  rovancs theme [status]
+  rovancs theme path
+  rovancs theme init [--force]
+  rovancs theme guide
+  rovancs theme reset
+
+Options:
+  --force         Overwrite existing theme.css (for 'init')
+  -h, --help      Show this help message
+
+Environment:
+  ROVANCS_THEME   Override the custom theme.css file path
 `;
 
 async function readPackageVersion(): Promise<string> {
@@ -513,6 +546,81 @@ async function runArchiveCommand(argv: string[]): Promise<void> {
   );
 }
 
+async function runThemeCommand(argv: string[]): Promise<void> {
+  if (argv.includes("-h") || argv.includes("--help") || argv[0] === "help") {
+    process.stdout.write(THEME_HELP_TEXT);
+    return;
+  }
+
+  const subcommand = argv[0] ?? "status";
+  const rest = argv.slice(1);
+
+  if (subcommand === "status") {
+    if (rest.length > 0) {
+      throw new Error(`Unknown theme option: ${rest[0]}`);
+    }
+    const status = await getThemeStatus();
+    process.stdout.write(formatThemeStatus(status));
+    return;
+  }
+
+  if (subcommand === "path") {
+    if (rest.length > 0) {
+      throw new Error(`Unknown theme option: ${rest[0]}`);
+    }
+    process.stdout.write(`${resolveThemePath()}\n`);
+    return;
+  }
+
+  if (subcommand === "init") {
+    let force = false;
+    for (const arg of rest) {
+      if (arg === "--force" || arg === "-f") {
+        force = true;
+        continue;
+      }
+      throw new Error(`Unknown theme option: ${arg}`);
+    }
+    const result = await initCustomThemeFile({ force });
+    if (result.created) {
+      process.stdout.write(
+        `${force ? "Wrote" : "Created"} starter theme at ${result.path}\nEdit it and refresh your browser to apply changes.\n`,
+      );
+    } else {
+      process.stdout.write(
+        `Theme file already exists at ${result.path}. Use --force to overwrite.\n`,
+      );
+    }
+    return;
+  }
+
+  if (subcommand === "guide") {
+    if (rest.length > 0) {
+      throw new Error(`Unknown theme option: ${rest[0]}`);
+    }
+    const status = await getThemeStatus();
+    process.stdout.write(formatThemeGuide(status));
+    return;
+  }
+
+  if (subcommand === "reset") {
+    if (rest.length > 0) {
+      throw new Error(`Unknown theme option: ${rest[0]}`);
+    }
+    const result = await resetCustomThemeFile();
+    if (result.removed) {
+      process.stdout.write(`Removed custom theme at ${result.path}\n`);
+    } else {
+      process.stdout.write(`No custom theme file existed at ${result.path}\n`);
+    }
+    return;
+  }
+
+  throw new Error(
+    `Unknown theme subcommand "${subcommand}". Run 'rovancs theme --help' for usage.`,
+  );
+}
+
 async function resolveBundledSkillDir(): Promise<string> {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidate = path.resolve(here, "../../skills/rovancs");
@@ -734,6 +842,10 @@ async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
   if (rawArgs[0] === "archive") {
     await runArchiveCommand(rawArgs.slice(1));
+    return;
+  }
+  if (rawArgs[0] === "theme") {
+    await runThemeCommand(rawArgs.slice(1));
     return;
   }
 

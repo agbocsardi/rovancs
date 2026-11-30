@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SessionResult } from "../../shared/types.js";
 
 export interface FinishSummaryProps {
   result: SessionResult;
   noWrite?: boolean;
   revertedSavedFiles?: boolean;
-  autoClosePending?: boolean;
+  autoClose: boolean;
+  autoCloseCountdown: number | null;
   autoCloseBlocked?: boolean;
+  onToggleAutoClose: (next: boolean) => void;
   onCancelAutoClose?: () => void;
 }
 
@@ -14,11 +16,22 @@ export function FinishSummary({
   result,
   noWrite = false,
   revertedSavedFiles = false,
-  autoClosePending = false,
+  autoClose,
+  autoCloseCountdown,
   autoCloseBlocked = false,
+  onToggleAutoClose,
   onCancelAutoClose,
 }: FinishSummaryProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const isCancelled = result.action === "cancel";
   const isSaveOnly = result.action === "save_only";
@@ -34,7 +47,13 @@ export function FinishSummary({
     try {
       await navigator.clipboard.writeText(result.formattedReport);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
     } catch {
       // Clipboard might be unavailable in restricted contexts
     }
@@ -66,9 +85,9 @@ export function FinishSummary({
                     ? "Edits and annotations were sent to the agent without modifying files on disk."
                     : "Your edits and annotations have been saved and delivered — you can close this tab."}
             </p>
-            {autoClosePending && (
-              <p className="tx-finish-autoclose-note">
-                Closing tab in 3 seconds…{" "}
+            {autoCloseCountdown !== null && autoCloseCountdown > 0 && (
+              <p className="tx-finish-autoclose-note" aria-live="polite">
+                Closing tab in {autoCloseCountdown}s…{" "}
                 {onCancelAutoClose && (
                   <button
                     type="button"
@@ -88,64 +107,77 @@ export function FinishSummary({
           </div>
         </div>
 
-        <div className="tx-finish-stats">
-          <div className="tx-finish-stat">
-            <span className="tx-finish-stat-value">{editedFiles.length}</span>
-            <span className="tx-finish-stat-label">
-              {allWritten
-                ? `File${editedFiles.length === 1 ? "" : "s"} written`
-                : `File${editedFiles.length === 1 ? "" : "s"} edited`}
-            </span>
+        <div className="tx-finish-body">
+          <div className="tx-finish-stats">
+            <div className="tx-finish-stat">
+              <span className="tx-finish-stat-value">{editedFiles.length}</span>
+              <span className="tx-finish-stat-label">
+                {allWritten
+                  ? `File${editedFiles.length === 1 ? "" : "s"} written`
+                  : `File${editedFiles.length === 1 ? "" : "s"} edited`}
+              </span>
+            </div>
+            <div className="tx-finish-stat">
+              <span className="tx-finish-stat-value">{result.comments.length}</span>
+              <span className="tx-finish-stat-label">
+                Comment{result.comments.length === 1 ? "" : "s"} sent
+              </span>
+            </div>
+            <div className="tx-finish-stat">
+              <span className="tx-finish-stat-value">{result.generalNote?.trim() ? "Yes" : "No"}</span>
+              <span className="tx-finish-stat-label">General note</span>
+            </div>
           </div>
-          <div className="tx-finish-stat">
-            <span className="tx-finish-stat-value">{result.comments.length}</span>
-            <span className="tx-finish-stat-label">
-              Comment{result.comments.length === 1 ? "" : "s"} sent
-            </span>
-          </div>
-          <div className="tx-finish-stat">
-            <span className="tx-finish-stat-value">{result.generalNote?.trim() ? "Yes" : "No"}</span>
-            <span className="tx-finish-stat-label">General note</span>
-          </div>
+
+          {editedFiles.length > 0 && (
+            <div className="tx-finish-section">
+              <div className="tx-finish-section-title">Modified files</div>
+              <ul className="tx-finish-file-list">
+                {editedFiles.map((file) => (
+                  <li key={file.path} className="tx-finish-file-row">
+                    <span className="tx-finish-filepath">
+                      {file.path}
+                      {!file.written && (
+                        <span className="tx-muted-hint"> (not written to disk)</span>
+                      )}
+                    </span>
+                    <span className="tx-finish-diffstat">
+                      <span className="tx-stat-add">+{file.additions}</span>{" "}
+                      <span className="tx-stat-del">−{file.deletions}</span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {result.formattedReport && (
+            <div className="tx-finish-section">
+              <div className="tx-finish-section-header">
+                <span className="tx-finish-section-title">Report sent to agent</span>
+                <button
+                  type="button"
+                  className="tx-chip-btn"
+                  onClick={() => void handleCopyReport()}
+                >
+                  {copied ? "Copied" : "Copy markdown"}
+                </button>
+              </div>
+              <pre className="tx-finish-report">{result.formattedReport}</pre>
+            </div>
+          )}
         </div>
 
-        {editedFiles.length > 0 && (
-          <div className="tx-finish-section">
-            <div className="tx-finish-section-title">Modified files</div>
-            <ul className="tx-finish-file-list">
-              {editedFiles.map((file) => (
-                <li key={file.path} className="tx-finish-file-row">
-                  <span className="tx-finish-filepath">
-                    {file.path}
-                    {!file.written && (
-                      <span className="tx-muted-hint"> (not written to disk)</span>
-                    )}
-                  </span>
-                  <span className="tx-finish-diffstat">
-                    <span className="tx-stat-add">+{file.additions}</span>{" "}
-                    <span className="tx-stat-del">−{file.deletions}</span>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {result.formattedReport && (
-          <div className="tx-finish-section">
-            <div className="tx-finish-section-header">
-              <span className="tx-finish-section-title">Report sent to agent</span>
-              <button
-                type="button"
-                className="tx-chip-btn"
-                onClick={() => void handleCopyReport()}
-              >
-                {copied ? "Copied" : "Copy markdown"}
-              </button>
-            </div>
-            <pre className="tx-finish-report">{result.formattedReport}</pre>
-          </div>
-        )}
+        <div className="tx-finish-footer">
+          <label className="tx-autoclose-toggle tx-finish-autoclose-toggle">
+            <input
+              type="checkbox"
+              checked={autoClose}
+              onChange={(e) => onToggleAutoClose(e.target.checked)}
+            />
+            <span>Auto-close tab after finishing</span>
+          </label>
+        </div>
       </div>
     </div>
   );

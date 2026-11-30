@@ -12,11 +12,10 @@ export interface CommentsPanelProps {
   onJumpToComment: (comment: CommentItem) => void;
   onUpdateComment: (commentId: string, nextBody: string) => void;
   onDeleteComment: (commentId: string) => void;
-  autoClose: boolean;
-  onToggleAutoClose: (next: boolean) => void;
   collapsed: boolean;
   onCollapse: () => void;
   width: number;
+  isOverlay?: boolean;
 }
 
 export function CommentsPanel({
@@ -29,11 +28,10 @@ export function CommentsPanel({
   onJumpToComment,
   onUpdateComment,
   onDeleteComment,
-  autoClose,
-  onToggleAutoClose,
   collapsed,
   onCollapse,
   width,
+  isOverlay = false,
 }: CommentsPanelProps) {
   const [filterScope, setFilterScope] = useState<"all" | "current">("all");
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -75,13 +73,13 @@ export function CommentsPanel({
 
   return (
     <aside
-      className="tx-sidebar tx-sidebar-right"
-      style={{ width }}
+      className={`tx-sidebar tx-sidebar-right ${isOverlay ? "is-overlay" : ""}`}
+      style={isOverlay ? undefined : { width }}
       aria-label="Comments and session summary"
     >
       <div className="tx-sidebar-header">
         <div className="tx-sidebar-title-group">
-          <span className="tx-sidebar-title">Annotations</span>
+          <span className="tx-sidebar-title">Notes</span>
           <span className="tx-pill-count">{comments.length}</span>
         </div>
         <div className="tx-sidebar-actions">
@@ -98,8 +96,9 @@ export function CommentsPanel({
               className={`tx-seg-btn ${filterScope === "current" ? "is-active" : ""}`}
               onClick={() => setFilterScope("current")}
               disabled={!selectedFile}
+              title={`Current file (${currentFileCount})`}
             >
-              File ({currentFileCount})
+              File
             </button>
           </div>
           <button
@@ -125,11 +124,8 @@ export function CommentsPanel({
       <div className="tx-comments-scroll">
         {visibleComments.length === 0 ? (
           <div className="tx-comments-empty">
-            <p className="tx-comments-empty-title">No annotations yet</p>
-            <p className="tx-comments-empty-sub">
-              {filterScope === "current" && comments.length > 0
-                ? "No comments on the active file. Switch to All to view comments on other files."
-                : "Select a passage in the editor or click a line gutter in diff review to leave feedback for the agent."}
+            <p className="tx-comments-empty-title">
+              {filterScope === "current" ? "No notes on this file" : "No notes yet"}
             </p>
           </div>
         ) : (
@@ -200,7 +196,17 @@ export function CommentsPanel({
                   )}
 
                   {isEditing ? (
-                    <div className="tx-comment-edit-box" onClick={(e) => e.stopPropagation()}>
+                    <div
+                      className="tx-comment-edit-box"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setEditingId(null);
+                        }
+                      }}
+                    >
                       <textarea
                         className="tx-textarea"
                         rows={3}
@@ -211,9 +217,6 @@ export function CommentsPanel({
                           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                             e.preventDefault();
                             commitEdit(comment.id);
-                          } else if (e.key === "Escape") {
-                            e.preventDefault();
-                            setEditingId(null);
                           }
                         }}
                       />
@@ -247,13 +250,13 @@ export function CommentsPanel({
 
       <div className="tx-general-note-box">
         <label className="tx-general-note-label" htmlFor="tx-general-note">
-          General note for agent
+          Note
         </label>
         <textarea
           id="tx-general-note"
           className="tx-textarea tx-general-note-input"
           rows={3}
-          placeholder="Optional overall instructions, tone notes, or next steps…"
+          placeholder="General note…"
           value={generalNote}
           onChange={(e) => onChangeGeneralNote(e.target.value)}
         />
@@ -263,14 +266,6 @@ export function CommentsPanel({
             comment{comments.length === 1 ? "" : "s"}
           </span>
         </div>
-        <label className="tx-autoclose-toggle">
-          <input
-            type="checkbox"
-            checked={autoClose}
-            onChange={(e) => onToggleAutoClose(e.target.checked)}
-          />
-          <span>Auto-close tab on finish / cancel</span>
-        </label>
       </div>
     </aside>
   );

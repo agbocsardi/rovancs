@@ -720,9 +720,6 @@ export function DocumentEditor({
               </button>
             </>
           )}
-          <span className="tx-shortcut-hint" title="Select text and press Cmd+Shift+M to comment">
-            Select text to comment
-          </span>
         </div>
       </div>
 
@@ -754,7 +751,20 @@ export function DocumentEditor({
           )}
 
           {composerOpen && composerAnchorPreview && (
-            <div className="tx-comment-popover" role="dialog" aria-label="Add comment">
+            <div
+              className="tx-comment-popover"
+              role="dialog"
+              aria-label="Add comment"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setComposerOpen(false);
+                  setComposerRange(null);
+                  viewRef.current?.focus();
+                }
+              }}
+            >
               <div className="tx-comment-popover-header">
                 <span className="tx-comment-popover-title">
                   Comment on {formatLineRange(composerAnchorPreview)}
@@ -781,23 +791,17 @@ export function DocumentEditor({
                 ref={composerInputRef}
                 className="tx-textarea"
                 rows={3}
-                placeholder="Write feedback or instruction for the agent…"
+                placeholder="Add a comment…"
                 value={composerBody}
                 onChange={(e) => setComposerBody(e.target.value)}
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                     e.preventDefault();
                     handleSubmitComment();
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    setComposerOpen(false);
-                    setComposerRange(null);
-                    viewRef.current?.focus();
                   }
                 }}
               />
               <div className="tx-comment-popover-footer">
-                <span className="tx-muted-hint">⌘Enter to save · Esc to cancel</span>
                 <div className="tx-btn-row">
                   <button
                     type="button"

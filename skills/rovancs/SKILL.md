@@ -103,3 +103,11 @@ Each comment is grouped by file and includes location metadata, a quoted passage
 - Run `rovancs archive digest [--project <slug|.>] [--ext <.tex,.md>] [--since <30d>] [--limit <30>]` to inspect a compact Markdown digest of past human edits and critiques.
 - Run `rovancs archive export --format pairs` to emit flattened JSONL edit (`rejected` → `chosen`) and comment records for analysis or fine-tuning.
 
+## 5. Customizing the Theme
+
+When the user asks to restyle or customize the `rovancs` UI (colors, fonts, contrast, editor/syntax palette, or layout tweaks):
+
+1. Run `rovancs theme guide` to view the active stylesheet path, `--tx-*` custom property groups, and layout selectors.
+2. Run `rovancs theme init` if no custom file exists yet (pass `--force` to reset to the commented starter template), or resolve the file path directly with `rovancs theme path` (overridable via `ROVANCS_THEME`).
+3. Edit the CSS file at that path—override `--tx-*` variables inside `html[data-theme="dark"]` and/or `html[data-theme="light"]`, plus optional component rules (`.tx-topbar`, `.tx-sidebar`, `.cm-editor`, etc.).
+4. Ask the user to refresh the browser tab; `/theme.css` is served live with `Cache-Control: no-store`, so edits apply immediately without rebuilding or restarting the session. Run `rovancs theme reset` to revert to the built-in theme.
