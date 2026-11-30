@@ -31,11 +31,7 @@ import {
   type FileReadResult,
   type HistoryProvider,
 } from "./history.js";
-import {
-  archiveSession,
-  readRovancsConfig,
-  resolveArchiveEnabled,
-} from "./archive.js";
+import { archiveSession } from "./archive.js";
 import { buildSessionResult } from "./report.js";
 import {
   buildPriorSessionContext,
@@ -937,10 +933,15 @@ export async function startSessionServer(
           rev: string,
         ): Promise<FileReadResult> => {
           if (rev === WORKING_REV) {
-            if (!workingSafeRel) {
-              return { kind: "missing" };
+            try {
+              const safe = await resolveSafePath(workspaceRoot, relPath);
+              return history.readFileStatusAtRevision(safe.relPath, rev);
+            } catch (err) {
+              if (err instanceof UnsafePathError && usesSnapshot) {
+                return { kind: "missing" };
+              }
+              throw err;
             }
-            return history.readFileStatusAtRevision(workingSafeRel, rev);
           }
           return history.readFileStatusAtRevision(relPath, rev);
         };
@@ -1200,14 +1201,8 @@ export async function startSessionServer(
             comments: normalizedComments,
           };
 
-          const archiveConfig = await readRovancsConfig();
-          const retentionEnabled = resolveArchiveEnabled(
-            archiveConfig,
-            options.noArchive ? false : undefined,
-          ).enabled;
-
           let snapshotId: string | undefined;
-          if (action !== "cancel" && !options.noWrite && retentionEnabled) {
+          if (action !== "cancel" && !options.noWrite) {
             try {
               const savedSnapshot = await saveSessionSnapshot({
                 workspaceRoot,

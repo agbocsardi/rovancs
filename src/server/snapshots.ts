@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { createReadStream, type Dirent } from "node:fs";
+import { constants as fsConstants, createReadStream, type Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -31,7 +31,7 @@ const SNAPSHOT_FILENAME_RE = /^[a-zA-Z0-9_-]{4,64}\.json$/;
 const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 const MAX_NONGIT_SNAPSHOT_FILES = 200;
 const MAX_SINGLE_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
-const MAX_TOTAL_SNAPSHOT_BYTES = 25 * 1024 * 1024; // 25 MiB
+const MAX_TOTAL_SNAPSHOT_BYTES = 25 * 1024 * 1024; // 25 MiB (counted on JSON-serialized content)
 const MAX_SNAPSHOT_JSON_BYTES = 40 * 1024 * 1024; // 40 MiB upper bound on snapshot JSON read
 const MAX_HASH_FILE_BYTES = 50 * 1024 * 1024; // 50 MiB cap for streaming SHA-256 of omitted/binary files
 const MAX_RETAINED_SNAPSHOTS = 20;
@@ -107,6 +107,44 @@ export function resolveSnapshotsDir(
 
 function hashTextSha256(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+async function readUtf8Bounded(
+  filePath: string,
+  maxBytes: number,
+): Promise<string | null> {
+  let handle: fs.FileHandle | undefined;
+  try {
+    const nonBlockFlag =
+      typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
+    handle = await fs.open(filePath, fsConstants.O_RDONLY | nonBlockFlag);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > maxBytes) {
+      return null;
+    }
+    const capPlusOne = maxBytes + 1;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, capPlusOne));
+    while (total < capPlusOne) {
+      const remaining = capPlusOne - total;
+      const { bytesRead } = await handle.read(
+        buf,
+        0,
+        Math.min(buf.length, remaining),
+        null,
+      );
+      if (bytesRead === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      total += bytesRead;
+    }
+    if (total > maxBytes) {
+      return null;
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    await handle?.close();
+  }
 }
 
 async function hashFileSha256(absPath: string, size: number): Promise<string | undefined> {
@@ -427,10 +465,13 @@ export async function saveSessionSnapshot(
       continue;
     }
 
-    const byteLength = Buffer.byteLength(readStatus.content, "utf8");
+    const serializedBytes = Buffer.byteLength(
+      JSON.stringify(readStatus.content),
+      "utf8",
+    );
     if (
-      byteLength > MAX_SINGLE_FILE_BYTES ||
-      totalBytes + byteLength > MAX_TOTAL_SNAPSHOT_BYTES
+      serializedBytes > MAX_SINGLE_FILE_BYTES ||
+      totalBytes + serializedBytes > MAX_TOTAL_SNAPSHOT_BYTES
     ) {
       files[relPath] = {
         content: null,
@@ -440,7 +481,7 @@ export async function saveSessionSnapshot(
       continue;
     }
 
-    totalBytes += byteLength;
+    totalBytes += serializedBytes;
     files[relPath] = { content: readStatus.content };
   }
 
@@ -544,16 +585,16 @@ export async function loadSessionSnapshot(
       .filter((item): item is { filePath: string; mtimeMs: number } => item !== null)
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-    const candidates: Array<{ snapshot: SessionSnapshot; mtimeMs: number }> = [];
-    let bestMatchMtimeMs: number | null = null;
+    let best: { snapshot: SessionSnapshot; mtimeMs: number } | null = null;
     for (const item of sortedFiles) {
       // Once we have a matching workspace snapshot and have moved >2s older in mtime,
       // stop reading older snapshot payloads.
-      if (bestMatchMtimeMs !== null && bestMatchMtimeMs - item.mtimeMs > 2_000) {
+      if (best !== null && best.mtimeMs - item.mtimeMs > 2_000) {
         break;
       }
       try {
-        const raw = await fs.readFile(item.filePath, "utf8");
+        const raw = await readUtf8Bounded(item.filePath, MAX_SNAPSHOT_JSON_BYTES);
+        if (raw === null) continue;
         const parsed = JSON.parse(raw) as unknown;
         if (!isValidSnapshotRecord(parsed)) continue;
         // Restrict "latest" strictly to the current workspaceRoot so parallel worktrees
@@ -567,9 +608,20 @@ export async function loadSessionSnapshot(
             false,
           )
         ) {
-          candidates.push({ snapshot: parsed, mtimeMs: item.mtimeMs });
-          if (bestMatchMtimeMs === null) {
-            bestMatchMtimeMs = item.mtimeMs;
+          if (best === null) {
+            best = { snapshot: parsed, mtimeMs: item.mtimeMs };
+          } else {
+            const curTime = Date.parse(parsed.timestamp);
+            const bestTime = Date.parse(best.snapshot.timestamp);
+            const isNewer =
+              !Number.isNaN(curTime) && !Number.isNaN(bestTime) && curTime !== bestTime
+                ? curTime > bestTime
+                : parsed.timestamp.localeCompare(best.snapshot.timestamp) > 0 ||
+                  (parsed.timestamp === best.snapshot.timestamp &&
+                    item.mtimeMs > best.mtimeMs);
+            if (isNewer) {
+              best = { snapshot: parsed, mtimeMs: item.mtimeMs };
+            }
           }
         }
       } catch {
@@ -577,24 +629,13 @@ export async function loadSessionSnapshot(
       }
     }
 
-    if (candidates.length === 0) {
+    if (best === null) {
       throw new InvalidRevisionError(
         `No prior rovancs session snapshots found for workspace: ${canonicalWorkspace}`,
       );
     }
 
-    candidates.sort((a, b) => {
-      const aTime = Date.parse(a.snapshot.timestamp);
-      const bTime = Date.parse(b.snapshot.timestamp);
-      if (!Number.isNaN(aTime) && !Number.isNaN(bTime) && bTime !== aTime) {
-        return bTime - aTime;
-      }
-      const cmp = b.snapshot.timestamp.localeCompare(a.snapshot.timestamp);
-      if (cmp !== 0) return cmp;
-      return b.mtimeMs - a.mtimeMs;
-    });
-
-    return candidates[0]!.snapshot;
+    return best.snapshot;
   }
 
   if (!SNAPSHOT_ID_RE.test(trimmed)) {
@@ -622,14 +663,19 @@ export async function loadSessionSnapshot(
     );
   }
 
-  let raw: string;
+  let raw: string | null;
   try {
-    raw = await fs.readFile(filePath, "utf8");
+    raw = await readUtf8Bounded(filePath, MAX_SNAPSHOT_JSON_BYTES);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       throw new InvalidRevisionError(`Session snapshot not found: ${trimmed}`);
     }
     throw err;
+  }
+  if (raw === null) {
+    throw new InvalidRevisionError(
+      `Session snapshot "${trimmed}" exceeds maximum allowed size`,
+    );
   }
 
   let parsed: unknown;
@@ -797,6 +843,15 @@ export function wrapHistoryWithSnapshot(
             return { kind: "missing" };
           }
           return { kind: "text", content: entry.content };
+        }
+        if (
+          !base.isGitRepo &&
+          snapshot.truncated &&
+          snapshot.knownFiles &&
+          snapshot.knownFiles.includes(cleanRel)
+        ) {
+          // Pre-existing non-git file omitted due to snapshot file cap: do not treat as newly added
+          return { kind: "binary" };
         }
         const fallbackHead = await resolveFallbackHeadCommit();
         if (fallbackHead) {
