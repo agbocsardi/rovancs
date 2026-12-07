@@ -1320,9 +1320,9 @@ html[data-theme="light"] .tx-drawer-backdrop {
   background: transparent;
   color: var(--tx-fg-muted);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 4px;
   cursor: pointer;
   white-space: nowrap;
@@ -1344,8 +1344,8 @@ html[data-theme="light"] .tx-drawer-backdrop {
 
 .tx-panel-tab-count {
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
-  opacity: 0.85;
+  font-size: 10.5px;
+  opacity: 0.78;
 }
 
 .tx-comments-subbar {

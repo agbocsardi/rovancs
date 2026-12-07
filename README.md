@@ -17,7 +17,7 @@ Open one or more plain-text files in a soft-wrapped editor to read, make direct 
 
 ### 2. Review Changes (`rovancs review`)
 
-Inspect split or unified diffs across git commits, staged changes, the working tree (including live unsaved drafts from Edit mode), or **strictly the changes since your last `rovancs` session** (`--from-session` / `fromSession`). Anchor comments to additions or deletions, verify how the agent addressed each prior comment in the **Prior** tab, and jump straight into editing the current file when needed.
+Inspect split or unified diffs across git commits, staged changes, the working tree (including live unsaved drafts from Edit mode), or **strictly the changes since your last `rovancs` session** (`--from-session` / `fromSession`). Anchor comments to additions or deletions, triage prior comments across the **Open** and **✓** (verified) tabs, and jump straight into editing the current file when needed.
 
 ![Review Changes workflow in rovancs](https://raw.githubusercontent.com/agbocsardi/rovancs/main/docs/screenshots/review-changes.png)
 
@@ -70,7 +70,7 @@ rovancs review --from-session latest \
 ```
 
 - **Strict turn isolation:** `rovancs` diffs `snapshot:<id> → working`, showing *only* what the agent changed since you clicked **Send**—even in a dirty git tree or a non-git folder.
-- **Comment verification:** the sidebar's **Prior** tab lists each original `[cN]` comment alongside the agent's reply, with checkboxes to tick them off as you verify and click-to-jump directly to the passage in Edit or Review mode.
+- **Comment verification:** the sidebar splits into **Notes** / **Open** / **✓** tabs — **Open** lists each unverified `[cN]` comment alongside the agent's reply with click-to-jump directly to the passage, and ticking a checkbox moves it into **✓** (verified) so **Open** always stays focused on what's left.
 
 ## Quick Start
 

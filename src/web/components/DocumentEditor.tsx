@@ -377,6 +377,8 @@ export function DocumentEditor({
       themeType: theme,
       diffStyle: "split" as const,
       overflow: "wrap" as const,
+      maxLineDiffLength: 10000,
+      tokenizeMaxLineLength: 10000,
       hunkSeparators: "line-info" as const,
     }),
     [theme],

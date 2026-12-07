@@ -457,6 +457,8 @@ export function DiffReview({
       themeType: theme,
       diffStyle,
       overflow: overflowMode,
+      maxLineDiffLength: 10000,
+      tokenizeMaxLineLength: 10000,
       hunkSeparators: "line-info" as const,
       enableLineSelection: true,
       enableGutterUtility: true,

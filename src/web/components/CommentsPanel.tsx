@@ -56,9 +56,9 @@ export function CommentsPanel({
     priorSession && (priorSession.comments.length > 0 || priorSession.generalNote),
   );
 
-  const [activeTab, setActiveTab] = useState<"notes" | "prior">(() =>
+  const [activeTab, setActiveTab] = useState<"notes" | "open" | "verified">(() =>
     priorSession && priorSession.comments.length > 0 && comments.length === 0
-      ? "prior"
+      ? "open"
       : "notes",
   );
   const [verifiedIds, setVerifiedIds] = useState<Set<string>>(() => new Set());
@@ -66,6 +66,7 @@ export function CommentsPanel({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
 
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const prevCommentCountRef = useRef(comments.length);
   const prevActiveCommentIdRef = useRef(activeCommentId);
   const prevPriorSessionIdRef = useRef(priorSession?.sessionId);
@@ -76,11 +77,11 @@ export function CommentsPanel({
       prevPriorSessionIdRef.current = priorSession?.sessionId;
       setVerifiedIds(new Set());
       if (priorSession && priorSession.comments.length > 0 && comments.length === 0) {
-        setActiveTab("prior");
+        setActiveTab("open");
       } else if (!hasPrior) {
         setActiveTab("notes");
       }
-    } else if (!hasPrior && activeTab === "prior") {
+    } else if (!hasPrior && activeTab !== "notes") {
       setActiveTab("notes");
     }
   }, [priorSession, hasPrior, comments.length, activeTab]);
@@ -100,6 +101,15 @@ export function CommentsPanel({
     prevActiveCommentIdRef.current = activeCommentId;
   }, [activeCommentId]);
 
+  const effectiveTab: "notes" | "open" | "verified" = hasPrior ? activeTab : "notes";
+
+  // Reset scroll to the top when switching tabs so Open always starts at the first unverified item
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [effectiveTab]);
+
   const toggleVerified = (id: string) => {
     setVerifiedIds((prev) => {
       const next = new Set(prev);
@@ -112,10 +122,17 @@ export function CommentsPanel({
     });
   };
 
-  const verifiedCount = useMemo(
-    () => priorComments.filter((item) => verifiedIds.has(item.id)).length,
+  const openPriorComments = useMemo(
+    () => priorComments.filter((item) => !verifiedIds.has(item.id)),
     [priorComments, verifiedIds],
   );
+
+  const verifiedPriorComments = useMemo(
+    () => priorComments.filter((item) => verifiedIds.has(item.id)),
+    [priorComments, verifiedIds],
+  );
+
+  const verifiedCount = verifiedPriorComments.length;
 
   const visibleComments = useMemo(() => {
     const list =
@@ -151,9 +168,10 @@ export function CommentsPanel({
     return null;
   }
 
-  const effectiveTab = hasPrior ? activeTab : "notes";
   const verifiedPct =
     priorComments.length > 0 ? Math.round((verifiedCount / priorComments.length) * 100) : 0;
+  const visiblePriorComments =
+    effectiveTab === "verified" ? verifiedPriorComments : openPriorComments;
 
   return (
     <aside
@@ -172,19 +190,35 @@ export function CommentsPanel({
               type="button"
               role="tab"
               aria-selected={effectiveTab === "notes"}
+              aria-label={`Notes (${comments.length})`}
+              title="Notes in this session"
               className={`tx-panel-tab ${effectiveTab === "notes" ? "is-active" : ""}`}
               onClick={() => setActiveTab("notes")}
             >
-              Notes <span className="tx-panel-tab-count">({comments.length})</span>
+              Notes <span className="tx-panel-tab-count">{comments.length}</span>
             </button>
             <button
               type="button"
               role="tab"
-              aria-selected={effectiveTab === "prior"}
-              className={`tx-panel-tab ${effectiveTab === "prior" ? "is-active" : ""}`}
-              onClick={() => setActiveTab("prior")}
+              aria-selected={effectiveTab === "open"}
+              aria-label={`Open prior comments (${openPriorComments.length})`}
+              title="Unverified prior comments"
+              className={`tx-panel-tab ${effectiveTab === "open" ? "is-active" : ""}`}
+              onClick={() => setActiveTab("open")}
             >
-              Prior <span className="tx-panel-tab-count">({priorComments.length})</span>
+              Open <span className="tx-panel-tab-count">{openPriorComments.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveTab === "verified"}
+              aria-label={`Verified prior comments (${verifiedPriorComments.length})`}
+              title="Verified prior comments"
+              className={`tx-panel-tab ${effectiveTab === "verified" ? "is-active" : ""}`}
+              onClick={() => setActiveTab("verified")}
+            >
+              <span aria-hidden="true">✓</span>{" "}
+              <span className="tx-panel-tab-count">{verifiedPriorComments.length}</span>
             </button>
           </div>
         ) : (
@@ -259,7 +293,7 @@ export function CommentsPanel({
         </div>
       )}
 
-      {hasPrior && effectiveTab === "prior" && priorComments.length > 0 && (
+      {hasPrior && effectiveTab !== "notes" && priorComments.length > 0 && (
         <div className="tx-prior-progress" aria-live="polite">
           <div className="tx-prior-progress-row">
             <span
@@ -277,24 +311,34 @@ export function CommentsPanel({
         </div>
       )}
 
-      <div className="tx-comments-scroll" role={hasPrior ? "tabpanel" : undefined}>
-        {effectiveTab === "prior" && priorSession ? (
+      <div
+        ref={scrollRef}
+        className="tx-comments-scroll"
+        role={hasPrior ? "tabpanel" : undefined}
+      >
+        {effectiveTab !== "notes" && priorSession ? (
           <div className="tx-comments-list">
-            {priorSession.generalNote && (
+            {effectiveTab === "open" && priorSession.generalNote && (
               <div className="tx-prior-general-note">
                 <span className="tx-prior-general-note-label">Prior note</span>
                 <p className="tx-prior-general-note-body">{priorSession.generalNote}</p>
               </div>
             )}
 
-            {priorComments.length === 0 ? (
-              !priorSession.generalNote && (
+            {visiblePriorComments.length === 0 ? (
+              !(effectiveTab === "open" && priorComments.length === 0 && priorSession.generalNote) && (
                 <div className="tx-comments-empty">
-                  <p className="tx-comments-empty-title">No prior comments</p>
+                  <p className="tx-comments-empty-title">
+                    {effectiveTab === "verified"
+                      ? "No verified comments yet"
+                      : priorComments.length === 0
+                        ? "No prior comments"
+                        : "All prior comments verified"}
+                  </p>
                 </div>
               )
             ) : (
-              priorComments.map((item) => {
+              visiblePriorComments.map((item) => {
                 const isVerified = verifiedIds.has(item.id);
                 const basename = getFileBasename(item.filePath);
 
@@ -311,8 +355,12 @@ export function CommentsPanel({
                         checked={isVerified}
                         onClick={(e) => e.stopPropagation()}
                         onChange={() => toggleVerified(item.id)}
-                        aria-label={`Mark ${item.refId} as verified`}
-                        title={isVerified ? "Mark unverified" : "Mark verified"}
+                        aria-label={
+                          isVerified
+                            ? `Mark ${item.refId} as unverified`
+                            : `Mark ${item.refId} as verified`
+                        }
+                        title={isVerified ? "Move back to Open" : "Mark verified"}
                       />
                       <div className="tx-prior-card-meta">
                         <span className="tx-prior-ref-badge">[{item.refId}]</span>
