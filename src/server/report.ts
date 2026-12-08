@@ -13,6 +13,11 @@ export interface BuildReportInput {
   payload: FinishPayload;
   writtenPaths: Set<string>;
   snapshotId?: string;
+  pausedDraftId?: string;
+  pausedCommentCount?: number;
+  pausedVerifiedCount?: number;
+  revertedFileCount?: number;
+  skippedRevertCount?: number;
 }
 
 export interface NumberedComment {
@@ -177,9 +182,21 @@ export function formatSessionReport(input: {
   editedFiles: FileDiffSummary[];
   comments: CommentItem[];
   snapshotId?: string;
+  pausedDraftId?: string;
+  pausedCommentCount?: number;
+  pausedVerifiedCount?: number;
 }): string {
-  const { action, workspaceRoot, generalNote, editedFiles, comments, snapshotId } =
-    input;
+  const {
+    action,
+    workspaceRoot,
+    generalNote,
+    editedFiles,
+    comments,
+    snapshotId,
+    pausedDraftId,
+    pausedCommentCount,
+    pausedVerifiedCount,
+  } = input;
   const lines: string[] = [];
 
   const statusLabel =
@@ -187,16 +204,44 @@ export function formatSessionReport(input: {
       ? "Finished"
       : action === "save_only"
         ? "Saved (No Agent Action Needed)"
-        : "Cancelled";
+        : action === "pause"
+          ? "Paused"
+          : "Cancelled";
   lines.push(`# Rovancs Session ${statusLabel}`);
   lines.push(`Workspace: ${formatInlineCode(workspaceRoot)}`);
-  if (snapshotId && action !== "cancel") {
+  if (snapshotId && action !== "cancel" && action !== "pause") {
     lines.push(`- **Session:** ${formatInlineCode(snapshotId)}`);
     if (action === "finish") {
       lines.push(
         `- **Follow-up review:** pass \`fromSession: "${snapshotId}"\` to \`rovancs_review\` (or \`--from-session ${snapshotId}\`) to diff only your next-turn edits`,
       );
     }
+  }
+
+  if (action === "pause") {
+    const draftParts: string[] = [];
+    const savedComments = pausedCommentCount ?? comments.length;
+    if (savedComments > 0) {
+      draftParts.push(`${savedComments} draft comment${savedComments === 1 ? "" : "s"}`);
+    }
+    if ((pausedVerifiedCount ?? 0) > 0) {
+      draftParts.push(`${pausedVerifiedCount} prior verified`);
+    }
+    if (generalNote?.trim()) {
+      draftParts.push("general note");
+    }
+    if (pausedDraftId) {
+      lines.push(
+        `- **Draft saved:** ${formatInlineCode(pausedDraftId)}${draftParts.length > 0 ? ` (${draftParts.join(", ")})` : ""}`,
+      );
+    }
+    lines.push("");
+    lines.push(
+      "_The user paused this session to continue later. Any manual file edits made so far were written to disk, and in-progress comments and review state were saved locally._",
+    );
+    lines.push(
+      "_Do not make follow-up edits right now. When the user is ready to continue, resume with `resume: true` on `rovancs_review` or `rovancs_open` (or run `rovancs resume`)._",
+    );
   }
 
   if (action === "save_only") {
@@ -207,14 +252,14 @@ export function formatSessionReport(input: {
   }
 
   const trimmedNote = generalNote?.trim();
-  if (trimmedNote) {
+  if (trimmedNote && action !== "pause") {
     lines.push("");
     lines.push("## General Note");
     lines.push(trimmedNote);
   }
 
   lines.push("");
-  if (action === "finish" || action === "save_only") {
+  if (action === "finish" || action === "save_only" || action === "pause") {
     const anyWritten = editedFiles.some((f) => f.written);
     if (editedFiles.length > 0 && !anyWritten) {
       lines.push("## File Edits (not written to disk — --no-write)");
@@ -239,6 +284,10 @@ export function formatSessionReport(input: {
       lines.push(`### ${formatInlineCode(file.path)}`);
       lines.push(chooseFence(file.patch.trimEnd(), "diff"));
     }
+  }
+
+  if (action === "pause") {
+    return `${lines.join("\n")}\n`;
   }
 
   lines.push("");
@@ -289,7 +338,18 @@ export function formatSessionReport(input: {
 }
 
 export function buildSessionResult(input: BuildReportInput): SessionResult {
-  const { workspaceRoot, baselines, payload, writtenPaths, snapshotId } = input;
+  const {
+    workspaceRoot,
+    baselines,
+    payload,
+    writtenPaths,
+    snapshotId,
+    pausedDraftId,
+    pausedCommentCount,
+    pausedVerifiedCount,
+    revertedFileCount,
+    skippedRevertCount,
+  } = input;
   const editedFiles: FileDiffSummary[] = [];
 
   for (const edit of payload.edits) {
@@ -319,15 +379,23 @@ export function buildSessionResult(input: BuildReportInput): SessionResult {
     editedFiles,
     comments: payload.comments,
     snapshotId,
+    pausedDraftId,
+    pausedCommentCount,
+    pausedVerifiedCount,
   });
 
   return {
     action: payload.action,
     workspaceRoot,
-    generalNote: trimmedNote,
+    generalNote: payload.action === "pause" ? undefined : trimmedNote,
     editedFiles,
-    comments: payload.comments,
+    comments: payload.action === "pause" ? [] : payload.comments,
     formattedReport,
     ...(snapshotId ? { snapshotId } : {}),
+    ...(pausedDraftId ? { pausedDraftId } : {}),
+    ...(pausedCommentCount !== undefined ? { pausedCommentCount } : {}),
+    ...(pausedVerifiedCount !== undefined ? { pausedVerifiedCount } : {}),
+    ...(revertedFileCount !== undefined ? { revertedFileCount } : {}),
+    ...(skippedRevertCount !== undefined ? { skippedRevertCount } : {}),
   };
 }

@@ -5,11 +5,17 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import {
+  isWorkingTreeLineComment,
+  reanchorSpanComment,
+  reanchorWorkingLineComment,
+} from "../shared/lineAnchor.js";
 import type {
   DiffFileResponse,
   DocumentState,
   FileChangeStatus,
   FinishPayload,
+  PausedSessionDraft,
   PriorSessionContext,
   RevisionDiffSummary,
   SessionInitPayload,
@@ -32,6 +38,19 @@ import {
   type HistoryProvider,
 } from "./history.js";
 import { archiveSession } from "./archive.js";
+import {
+  DraftBusyError,
+  DraftConflictError,
+  DraftTooLargeError,
+  InvalidDraftError,
+  commitPreparedPausedDraftUnlocked,
+  deletePausedDraft,
+  loadPausedDraftStatus,
+  preparePausedDraft,
+  verifyDraftCasUnlocked,
+  withWorkspaceDraftLock,
+  type PreparedPausedDraft,
+} from "./drafts.js";
 import { buildSessionResult } from "./report.js";
 import {
   buildPriorSessionContext,
@@ -44,6 +63,13 @@ import {
 import { readCustomThemeCss } from "./theme.js";
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024; // 20 MB
+
+interface SavedWriteRecord {
+  content: string;
+  mtimeMs: bigint;
+  size: bigint;
+  revertTarget: string | null;
+}
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -86,20 +112,56 @@ const CommentItemSchema = z.object({
   createdAt: z.string(),
 });
 
+const hasLoneSurrogate = (s: string): boolean => {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+};
+
 const FinishEditSchema = z.object({
   path: z.string().min(1),
-  content: z.string(),
+  content: z
+    .string()
+    .refine((s) => !s.includes("\0"), {
+      message: "File content cannot contain NUL bytes",
+    })
+    .refine((s) => !hasLoneSurrogate(s), {
+      message: "File content contains unpaired UTF-16 surrogates",
+    }),
 });
 
 const SavePayloadSchema = z.object({
   edits: z.array(FinishEditSchema),
 });
 
+const PauseStateSchema = z.object({
+  mode: z.enum(["edit", "review"]),
+  selectedFile: z.string().min(1).nullable(),
+  fromRev: z.string().min(1).max(128),
+  toRev: z.string().min(1).max(128),
+  verifiedPriorIds: z.array(z.string().min(1)),
+  expectedDraftId: z.string().min(1).max(128).nullable().optional(),
+});
+
 const FinishPayloadSchema = z.object({
-  action: z.enum(["finish", "save_only", "cancel"]),
+  action: z.enum(["finish", "save_only", "pause", "cancel"]),
   generalNote: z.string().optional(),
   edits: z.array(FinishEditSchema),
   comments: z.array(CommentItemSchema),
+  pauseState: PauseStateSchema.optional(),
+  clearPausedDraftId: z.string().min(1).max(128).optional(),
+  restoredEditedFiles: z.array(z.string().min(1)).optional(),
 });
 
 export interface SessionOptions {
@@ -110,6 +172,7 @@ export interface SessionOptions {
   toRev?: string;
   fromSession?: string;
   commentReplies?: Record<string, string>;
+  resume?: boolean;
   port?: number;
   openBrowser?: boolean;
   noWrite?: boolean;
@@ -525,99 +588,320 @@ export async function startSessionServer(
   options: SessionOptions,
 ): Promise<RunningSessionServer> {
   const workspaceRoot = await fs.realpath(options.workspaceRoot);
+  const existingDraftStatus = await loadPausedDraftStatus(workspaceRoot);
+  let resumedDraft: PausedSessionDraft | undefined;
+  let pendingPausedDraft: PausedSessionDraft | null = null;
+  let resumeWarning: string | undefined;
+
+  if (options.resume) {
+    if (existingDraftStatus.status === "missing") {
+      throw new Error(
+        `No paused rovancs session found for workspace: ${workspaceRoot}`,
+      );
+    }
+    if (existingDraftStatus.status === "invalid") {
+      throw new Error(
+        `Paused rovancs draft for workspace ${workspaceRoot} could not be loaded: ${existingDraftStatus.reason}`,
+      );
+    }
+    resumedDraft = existingDraftStatus.draft;
+  } else if (existingDraftStatus.status === "ok") {
+    pendingPausedDraft = existingDraftStatus.draft;
+  } else if (existingDraftStatus.status === "invalid") {
+    console.error(
+      `rovancs warning: ignoring unreadable paused draft (${existingDraftStatus.reason})`,
+    );
+  }
+
+  let effectiveMode: SessionMode = resumedDraft ? resumedDraft.mode : options.mode;
+  let effectiveCommentReplies: Record<string, string> | undefined = options.commentReplies;
+  const effectiveRequestedFiles =
+    options.files && options.files.length > 0
+      ? options.files
+      : resumedDraft && resumedDraft.targetFiles.length > 0
+        ? resumedDraft.targetFiles
+        : options.files;
+
   const baseHistory = await createHistoryProvider(workspaceRoot);
   let history: HistoryProvider = baseHistory;
   let priorSession: PriorSessionContext | undefined;
 
-  const trimmedFromRev = options.fromRev?.trim() || undefined;
-  const trimmedToRev = options.toRev?.trim() || undefined;
-  const rawFromSession = options.fromSession?.trim() || undefined;
+  const explicitFromRev = options.fromRev?.trim() || undefined;
+  const explicitToRev = options.toRev?.trim() || undefined;
+  const explicitFromSession = options.fromSession?.trim() || undefined;
 
-  const sessionFromOption = rawFromSession
-    ? isSnapshotRev(rawFromSession)
-      ? parseSnapshotId(rawFromSession)
-      : rawFromSession
+  const explicitSessionFromOption = explicitFromSession
+    ? isSnapshotRev(explicitFromSession)
+      ? parseSnapshotId(explicitFromSession)
+      : explicitFromSession
     : null;
-  const sessionFromFromRev =
-    trimmedFromRev && isSnapshotRev(trimmedFromRev)
-      ? parseSnapshotId(trimmedFromRev)
+  const explicitSessionFromFromRev =
+    explicitFromRev && isSnapshotRev(explicitFromRev)
+      ? parseSnapshotId(explicitFromRev)
       : null;
-  const sessionFromToRev =
-    trimmedToRev && isSnapshotRev(trimmedToRev)
-      ? parseSnapshotId(trimmedToRev)
+  const explicitSessionFromToRev =
+    explicitToRev && isSnapshotRev(explicitToRev)
+      ? parseSnapshotId(explicitToRev)
       : null;
 
-  // Reject conflicting base inputs when --from-session is paired with a different --from revision
-  if (sessionFromOption && trimmedFromRev && !sessionFromFromRev) {
+  // Reject conflicting explicit base inputs upfront
+  if (explicitSessionFromOption && explicitFromRev && !explicitSessionFromFromRev) {
     throw new InvalidRevisionError(
-      `Cannot combine --from-session (${sessionFromOption}) with a different --from revision (${trimmedFromRev})`,
+      `Cannot combine --from-session (${explicitSessionFromOption}) with a different --from revision (${explicitFromRev})`,
     );
   }
 
-  // Reject conflicting snapshot IDs across --from-session / --from / --to upfront
-  const requestedIds = [
-    sessionFromOption,
-    sessionFromFromRev,
-    sessionFromToRev,
+  const explicitRequestedIds = [
+    explicitSessionFromOption,
+    explicitSessionFromFromRev,
+    explicitSessionFromToRev,
   ].filter((v): v is string => v !== null);
-  const uniqueRequestedIds = Array.from(new Set(requestedIds));
-  if (uniqueRequestedIds.length > 1) {
+  const uniqueExplicitIds = Array.from(new Set(explicitRequestedIds));
+  if (uniqueExplicitIds.length > 1) {
     throw new InvalidRevisionError(
-      `Cannot compare two different session snapshots in one range: ${uniqueRequestedIds.join(" vs ")}`,
+      `Cannot compare two different session snapshots in one range: ${uniqueExplicitIds.join(" vs ")}`,
     );
   }
-  const requestedSessionId = uniqueRequestedIds[0] ?? null;
+  const explicitRequestedSessionId = uniqueExplicitIds[0] ?? null;
+
+  // Load any explicit snapshot (or resumed draft's snapshot) FIRST so aliases like "latest"
+  // resolve to concrete snapshot IDs before inheriting compatible draft endpoints.
+  const requestedSessionId =
+    explicitRequestedSessionId ?? resumedDraft?.fromSession ?? null;
+  const sessionIdCameFromDraft = Boolean(
+    !explicitRequestedSessionId && resumedDraft?.fromSession,
+  );
 
   if (requestedSessionId) {
-    const gitMeta = await readGitProjectMetadata(workspaceRoot);
-    const snapshot = await loadSessionSnapshot(
-      requestedSessionId,
-      workspaceRoot,
-      gitMeta.gitCommonDir,
-      gitMeta.gitPrefix,
-    );
-    history = wrapHistoryWithSnapshot(baseHistory, snapshot, {
-      allowLatestAlias: requestedSessionId === "latest",
-    });
-    priorSession = buildPriorSessionContext(snapshot, options.commentReplies);
+    try {
+      const gitMeta = await readGitProjectMetadata(workspaceRoot);
+      const snapshot = await loadSessionSnapshot(
+        requestedSessionId,
+        workspaceRoot,
+        gitMeta.gitCommonDir,
+        gitMeta.gitPrefix,
+      );
+      history = wrapHistoryWithSnapshot(baseHistory, snapshot, {
+        allowLatestAlias: requestedSessionId === "latest",
+      });
+      // Validate snapshot usability upfront (e.g. its git headCommit still exists)
+      // so broken snapshots never silently pass session init and fail later on /api/revisions/diff.
+      await history.resolveRevisionId(`snapshot:${snapshot.id}`);
+      // Only inherit saved commentReplies from a resumed draft when the resolved snapshot matches it
+      effectiveCommentReplies =
+        options.commentReplies ??
+        (resumedDraft?.fromSession && snapshot.id === resumedDraft.fromSession
+          ? resumedDraft.commentReplies
+          : undefined);
+      priorSession = buildPriorSessionContext(snapshot, effectiveCommentReplies);
+    } catch (err) {
+      if (!sessionIdCameFromDraft) {
+        throw err;
+      }
+      // Resumed draft pointed at a pruned or unusable snapshot; restore notes/edits safely on current workspace
+      history = baseHistory;
+      priorSession = undefined;
+      effectiveCommentReplies = options.commentReplies;
+      resumeWarning =
+        "Prior session snapshot is no longer available; restored your paused notes against the current workspace.";
+      if (!baseHistory.isGitRepo && effectiveMode === "review") {
+        effectiveMode = "edit";
+      }
+    }
   }
 
-  // Only default fromRev to the snapshot when --from-session (or fromRev) selected it,
-  // never when the snapshot came solely from --to (which would collapse to an empty range).
-  const snapshotCameOnlyFromToRev =
-    !sessionFromOption && !sessionFromFromRev && Boolean(sessionFromToRev);
-  const effectiveFromRev =
-    trimmedFromRev ??
-    (priorSession && !snapshotCameOnlyFromToRev
+  const resolvedSnapId = priorSession?.sessionId ?? null;
+  const explicitFromSessionMatchesDraft = Boolean(
+    explicitSessionFromOption &&
+      resumedDraft?.fromSession &&
+      resolvedSnapId === resumedDraft.fromSession,
+  );
+
+  let trimmedFromRev = explicitFromRev;
+  let trimmedToRev = explicitToRev;
+  let fromRevCameFromDraft = false;
+  let toRevCameFromDraft = false;
+
+  if (resumedDraft) {
+    if (
+      !trimmedFromRev &&
+      (!explicitSessionFromOption || explicitFromSessionMatchesDraft) &&
+      resumedDraft.fromRev
+    ) {
+      const draftFromSnap = isSnapshotRev(resumedDraft.fromRev)
+        ? parseSnapshotId(resumedDraft.fromRev)
+        : null;
+      if (!draftFromSnap || draftFromSnap === resolvedSnapId) {
+        trimmedFromRev = resumedDraft.fromRev;
+        fromRevCameFromDraft = true;
+      }
+    }
+    if (!trimmedToRev && resumedDraft.toRev) {
+      const draftToSnap = isSnapshotRev(resumedDraft.toRev)
+        ? parseSnapshotId(resumedDraft.toRev)
+        : null;
+      if (!draftToSnap || draftToSnap === resolvedSnapId) {
+        trimmedToRev = resumedDraft.toRev;
+        toRevCameFromDraft = true;
+      }
+    }
+  }
+
+  // Only default fromRev/toRev to snapshot->working when an explicit --from-session or --from snapshot selected it,
+  // never when fromSession came from draft metadata or when the snapshot came solely from --to.
+  const explicitSessionSelectedBase = Boolean(
+    explicitSessionFromOption || explicitSessionFromFromRev,
+  );
+  const fallbackExplicitFromRev =
+    explicitFromRev ??
+    (priorSession && explicitSessionSelectedBase
       ? priorSession.snapshotRev
       : undefined);
-  const effectiveToRev =
-    trimmedToRev ??
-    (priorSession && !snapshotCameOnlyFromToRev ? WORKING_REV : undefined);
+  const fallbackExplicitToRev =
+    explicitToRev ??
+    (priorSession && explicitSessionSelectedBase ? WORKING_REV : undefined);
+
+  const effectiveFromRev = trimmedFromRev ?? fallbackExplicitFromRev;
+  const effectiveToRev = trimmedToRev ?? fallbackExplicitToRev;
 
   // Resolve revisions before binding/opening the browser so bad --from/--to fail fast.
-  const defaults = await determineDefaultRevisions(
-    history,
-    options.mode,
-    effectiveFromRev,
-    effectiveToRev,
-  );
+  let defaults: { defaultFromRev: string; defaultToRev: string };
+  const usingAnyDraftRev = fromRevCameFromDraft || toRevCameFromDraft;
+  try {
+    defaults = await determineDefaultRevisions(
+      history,
+      effectiveMode,
+      effectiveFromRev,
+      effectiveToRev,
+    );
+  } catch (err) {
+    if (!usingAnyDraftRev || !(err instanceof InvalidRevisionError)) {
+      throw err;
+    }
+    // Never swallow an InvalidRevisionError caused by an explicit caller-supplied endpoint
+    if (explicitFromRev) {
+      await history.resolveRevisionId(explicitFromRev);
+    }
+    if (explicitToRev) {
+      await history.resolveRevisionId(explicitToRev);
+    }
+    resumeWarning =
+      resumeWarning ??
+      "Original revision range is no longer available; restored your paused notes against the current workspace.";
+    if (!history.isGitRepo && !priorSession && effectiveMode === "review") {
+      effectiveMode = "edit";
+    }
+    // Drop only the draft-inherited endpoint(s), keeping any valid explicit endpoint or --from-session base
+    defaults = await determineDefaultRevisions(
+      history,
+      effectiveMode,
+      fallbackExplicitFromRev,
+      fallbackExplicitToRev,
+    );
+  }
+
+  if (
+    resumedDraft &&
+    !resumeWarning &&
+    (defaults.defaultFromRev !== resumedDraft.fromRev ||
+      defaults.defaultToRev !== resumedDraft.toRev ||
+      Boolean(resumedDraft.fromSession && priorSession?.sessionId !== resumedDraft.fromSession))
+  ) {
+    resumeWarning =
+      "Resumed with custom revision overrides; the original paused draft remains saved unless replaced or discarded.";
+  }
   const webDir = await resolveExistingWebDir();
   const sessionId = crypto.randomUUID();
   const startedAt = new Date();
   const { targetFiles, focusDirPrefixes } = await normalizeRequestedFiles(
     workspaceRoot,
-    options.files,
+    effectiveRequestedFiles,
   );
 
   // Maps repo-relative path -> initial baseline content recorded on first read
   const baselines = new Map<string, string>();
   // Tracks whether a path existed on disk before the session first modified it
   const existedBeforeSession = new Map<string, boolean>();
-  // Tracks files written mid-session via POST /api/save so Finish reports them or Cancel reverts them
-  const savedOnDiskPaths = new Set<string>();
+  // Tracks files written mid-session via POST /api/save or Pause so Cancel only
+  // reverts files that have not been externally modified since we wrote them.
+  const savedWriteState = new Map<string, SavedWriteRecord>();
   let settled = false;
   let boundPort = 0;
+
+  const utf8StrictDecoder = new TextDecoder("utf-8", {
+    fatal: true,
+    ignoreBOM: true,
+  });
+
+  const lstatRegularFile = async (
+    absPath: string,
+  ): Promise<import("node:fs").BigIntStats | null> => {
+    try {
+      const st = await fs.lstat(absPath, { bigint: true });
+      if (st.isSymbolicLink() || !st.isFile()) return null;
+      return st;
+    } catch {
+      return null;
+    }
+  };
+
+  // Reads raw file bytes, distinguishing missing files (ENOENT) from binary/non-UTF-8 files.
+  const readExistingTextFileSafe = async (
+    absPath: string,
+    relPath: string,
+  ): Promise<{ exists: false; content: null } | { exists: true; content: string }> => {
+    let bytes: Buffer;
+    try {
+      bytes = await fs.readFile(absPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { exists: false, content: null };
+      }
+      throw err;
+    }
+    if (bytes.includes(0)) {
+      throw new Error(`Refusing to overwrite binary file: ${relPath}`);
+    }
+    try {
+      return { exists: true, content: utf8StrictDecoder.decode(bytes) };
+    } catch {
+      throw new Error(`Refusing to overwrite non-UTF-8 binary file: ${relPath}`);
+    }
+  };
+
+  const checkStillOwnsDisk = async (
+    absPath: string,
+    record: SavedWriteRecord | undefined,
+    currentDisk: string | null,
+  ): Promise<boolean> => {
+    if (!record || currentDisk !== record.content) return false;
+    const st = await lstatRegularFile(absPath);
+    if (!st) return false;
+    return st.mtimeMs === record.mtimeMs && st.size === record.size;
+  };
+
+  const recordSavedWrite = async (
+    relPath: string,
+    absPath: string,
+    content: string,
+    revertTarget: string | null,
+  ): Promise<void> => {
+    if (content === revertTarget) {
+      savedWriteState.delete(relPath);
+      return;
+    }
+    const st = await lstatRegularFile(absPath);
+    if (!st) {
+      savedWriteState.delete(relPath);
+      return;
+    }
+    savedWriteState.set(relPath, {
+      content,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      revertTarget,
+    });
+  };
 
   // Serialize /api/save and /api/finish mutations so concurrent requests never interleave
   let mutationChain: Promise<void> = Promise.resolve();
@@ -801,7 +1085,14 @@ export async function startSessionServer(
         const firstModified = mergedFiles.find(
           (f) => f.status !== "unchanged",
         );
+        const resumedInitialFile =
+          resumedDraft?.selectedFile &&
+          (knownPaths.has(resumedDraft.selectedFile) ||
+            resumedDraft.comments.some((c) => c.filePath === resumedDraft.selectedFile))
+            ? resumedDraft.selectedFile
+            : undefined;
         const initialFile =
+          resumedInitialFile ??
           targetFiles[0] ??
           firstInFocusDir?.path ??
           firstModified?.path ??
@@ -810,12 +1101,12 @@ export async function startSessionServer(
 
         const payload: SessionInitPayload = {
           sessionId,
-          mode: options.mode,
+          mode: effectiveMode,
           workspaceRoot,
           workspaceName: path.basename(workspaceRoot) || workspaceRoot,
           isGitRepo: history.isGitRepo,
           noWrite: Boolean(options.noWrite),
-          hasSavedToDisk: savedOnDiskPaths.size > 0,
+          hasSavedToDisk: savedWriteState.size > 0,
           initialFile,
           targetFiles,
           files: mergedFiles,
@@ -823,9 +1114,32 @@ export async function startSessionServer(
           defaultFromRev: defaults.defaultFromRev,
           defaultToRev: defaults.defaultToRev,
           ...(priorSession ? { priorSession } : {}),
+          ...(resumedDraft ? { resumedDraft } : {}),
+          ...(pendingPausedDraft ? { pausedDraft: pendingPausedDraft } : {}),
+          ...(resumeWarning ? { resumeWarning } : {}),
         };
 
         sendJson(res, 200, payload);
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/draft") {
+        await withMutationLock(async () => {
+          if (settled) {
+            sendError(res, 409, "Session has already finished");
+            return;
+          }
+          const requestedId = reqUrl.searchParams.get("id")?.trim();
+          if (!requestedId) {
+            sendError(res, 400, "Missing required query parameter: id");
+            return;
+          }
+          const removed = await deletePausedDraft(workspaceRoot, requestedId);
+          if (removed || pendingPausedDraft?.id === requestedId) {
+            pendingPausedDraft = null;
+          }
+          sendJson(res, 200, { ok: true, removed });
+        });
         return;
       }
 
@@ -1039,44 +1353,72 @@ export async function startSessionServer(
           if (!validated) return;
 
           const savedPaths: string[] = [];
+          const reconciledContents: Record<string, string> = Object.create(null);
           for (const edit of validated.normalizedEdits) {
             const safe = validated.editSafes.get(edit.path)!;
             const baseline = baselines.get(edit.path) ?? "";
-            const currentDisk = await history.readFileAtRevision(
-              safe.relPath,
-              WORKING_REV,
+            const diskRead = await readExistingTextFileSafe(safe.absPath, edit.path);
+            const currentDisk = diskRead.content;
+            const prevRecord = savedWriteState.get(edit.path);
+            const ownsDisk = await checkStillOwnsDisk(
+              safe.absPath,
+              prevRecord,
+              currentDisk,
             );
+
             if (
               edit.content === baseline &&
               existedBeforeSession.get(edit.path) === false
             ) {
-              if (currentDisk !== null) {
-                await fs.unlink(safe.absPath).catch((err) => {
-                  if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-                    throw err;
-                  }
-                });
+              // Returning a newly created file to its empty baseline:
+              // unlink if owned and created by us; restore revertTarget if another edit intervened;
+              // leave untouched and report actual disk content if externally modified.
+              if (ownsDisk && prevRecord) {
+                if (prevRecord.revertTarget === null) {
+                  await fs.unlink(safe.absPath).catch((err) => {
+                    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                      throw err;
+                    }
+                  });
+                  savedPaths.push(edit.path);
+                } else {
+                  await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
+                  await fs.writeFile(safe.absPath, prevRecord.revertTarget, "utf8");
+                  reconciledContents[edit.path] = prevRecord.revertTarget;
+                }
+              } else if (currentDisk !== null && currentDisk !== edit.content) {
+                reconciledContents[edit.path] = currentDisk;
+              } else {
+                savedPaths.push(edit.path);
               }
-              savedOnDiskPaths.delete(edit.path);
-              savedPaths.push(edit.path);
+              savedWriteState.delete(edit.path);
               continue;
             }
+
             if (currentDisk === edit.content) {
-              if (edit.content === baseline) savedOnDiskPaths.delete(edit.path);
+              if (edit.content === baseline && (!prevRecord || prevRecord.revertTarget === baseline)) {
+                savedWriteState.delete(edit.path);
+              }
               savedPaths.push(edit.path);
               continue;
             }
+
+            const revertTarget = ownsDisk && prevRecord ? prevRecord.revertTarget : currentDisk;
             await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
             await fs.writeFile(safe.absPath, edit.content, "utf8");
-            // Back at baseline: nothing for Cancel to revert anymore.
-            if (edit.content === baseline) savedOnDiskPaths.delete(edit.path);
-            else savedOnDiskPaths.add(edit.path);
+            await recordSavedWrite(edit.path, safe.absPath, edit.content, revertTarget);
             savedPaths.push(edit.path);
           }
 
           sendJson(res, 200, {
             ok: true,
-            result: { savedPaths, hasSavedToDisk: savedOnDiskPaths.size > 0 },
+            result: {
+              savedPaths,
+              hasSavedToDisk: savedWriteState.size > 0,
+              ...(Object.keys(reconciledContents).length > 0
+                ? { reconciledContents }
+                : {}),
+            },
           });
         });
         return;
@@ -1119,72 +1461,272 @@ export async function startSessionServer(
 
           const action = parsed.data.action;
           const shouldWrite =
-            (action === "finish" || action === "save_only") && !options.noWrite;
+            (action === "finish" || action === "save_only" || action === "pause") &&
+            !options.noWrite;
 
-          // On finish/save_only, recover any files saved mid-session via /api/save
-          // that weren't resent (e.g. after a browser tab reload).
-          if (action === "finish" || action === "save_only") {
-            for (const savedPath of savedOnDiskPaths) {
+          // Keep client-submitted edits strictly separate from recovered mid-session saves
+          // so recovered disk files feed reporting/snapshots without ever entering the write loop.
+          const submittedEdits = normalizedEdits;
+
+          if (action === "pause" && options.noWrite) {
+            for (const edit of submittedEdits) {
+              const safe = editSafes.get(edit.path)!;
+              const currentDisk =
+                (await history.readFileAtRevision(safe.relPath, WORKING_REV)) ?? "";
+              if (edit.content !== currentDisk) {
+                sendError(
+                  res,
+                  400,
+                  "Cannot pause with unsaved file edits in --no-write mode. Revert file edits or use Send.",
+                );
+                return;
+              }
+            }
+          }
+
+          // On finish/save_only/pause, recover any files saved mid-session via /api/save
+          // that weren't resent (for reporting & snapshot priority — NEVER rewritten or unlinked).
+          const recoveredEdits: FinishPayload["edits"] = [];
+          if (action === "finish" || action === "save_only" || action === "pause") {
+            for (const savedPath of savedWriteState.keys()) {
               if (editSafes.has(savedPath)) continue;
-              const safe = await resolveSafePath(workspaceRoot, savedPath);
+              let safe: { relPath: string; absPath: string };
+              try {
+                safe = await resolveSafePath(workspaceRoot, savedPath);
+              } catch {
+                // Skip if a previously saved path was replaced with an unsafe symlink outside the workspace
+                continue;
+              }
               const diskResult = await history.readFileStatusAtRevision(
                 safe.relPath,
                 WORKING_REV,
               );
               if (diskResult.kind === "text") {
-                normalizedEdits.push({
+                recoveredEdits.push({
                   path: safe.relPath,
                   content: diskResult.content,
                 });
-                editSafes.set(safe.relPath, safe);
               }
             }
           }
 
-          const writtenPaths = new Set<string>();
+          // Re-anchor any working-tree line comments and span comments (including on unvisited files)
+          // against the latest submitted or on-disk content before saving a Pause draft or building the report.
+          if (action === "finish" || action === "pause") {
+            const submittedByPath = new Map(
+              submittedEdits.map((e) => [e.path, e.content]),
+            );
+            const diskTextCache = new Map<string, string | null>();
+            for (let i = 0; i < normalizedComments.length; i++) {
+              const comment = normalizedComments[i]!;
+              const needsLineReanchor = isWorkingTreeLineComment(comment);
+              const needsSpanReanchor = comment.anchor.kind === "span";
+              if (!needsLineReanchor && !needsSpanReanchor) continue;
+              let latestText = submittedByPath.get(comment.filePath);
+              if (latestText === undefined) {
+                if (!diskTextCache.has(comment.filePath)) {
+                  const safe = await resolveSafePath(
+                    workspaceRoot,
+                    comment.filePath,
+                  ).catch(() => null);
+                  const disk = safe
+                    ? await history
+                        .readFileAtRevision(safe.relPath, WORKING_REV)
+                        .catch(() => null)
+                    : null;
+                  diskTextCache.set(comment.filePath, disk);
+                }
+                latestText = diskTextCache.get(comment.filePath) ?? undefined;
+              }
+              if (latestText !== undefined) {
+                normalizedComments[i] = needsSpanReanchor
+                  ? reanchorSpanComment(comment, latestText)
+                  : reanchorWorkingLineComment(comment, latestText);
+              }
+            }
+          }
 
-          if (action === "cancel") {
-            // Revert any files written mid-session via /api/save so Cancel leaves disk untouched
-            if (!options.noWrite && savedOnDiskPaths.size > 0) {
-              for (const savedPath of savedOnDiskPaths) {
-                const safe = await resolveSafePath(workspaceRoot, savedPath);
-                const existed = existedBeforeSession.get(safe.relPath);
-                if (existed === false) {
-                  await fs.unlink(safe.absPath).catch((err) => {
-                    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-                      throw err;
-                    }
-                  });
+          const allEdits: FinishPayload["edits"] = [
+            ...submittedEdits,
+            ...recoveredEdits,
+          ];
+          const normalizedRestoredEditedFiles = (
+            parsed.data.restoredEditedFiles ?? []
+          ).map((p) => resolveLexicalRelPath(p));
+
+          // Validate & stage the paused draft (schema + 4 MiB cap + paths) BEFORE writing any workspace files
+          let preparedDraft: PreparedPausedDraft | undefined;
+          let pauseExpectedDraftId: string | null = null;
+          if (action === "pause") {
+            const ps = parsed.data.pauseState;
+            const draftMode: SessionMode = ps?.mode ?? effectiveMode;
+            const draftSelectedFile = ps?.selectedFile
+              ? resolveLexicalRelPath(ps.selectedFile)
+              : null;
+            const draftFromRev = ps?.fromRev ?? defaults.defaultFromRev;
+            const draftToRev = ps?.toRev ?? defaults.defaultToRev;
+            const draftVerifiedIds = ps?.verifiedPriorIds ?? [];
+            pauseExpectedDraftId =
+              ps?.expectedDraftId !== undefined
+                ? ps.expectedDraftId
+                : (resumedDraft?.id ?? null);
+            const draftEditedFiles = Array.from(
+              new Set([
+                ...(resumedDraft?.editedFiles ?? []),
+                ...normalizedRestoredEditedFiles,
+                ...allEdits
+                  .filter((edit) => edit.content !== (baselines.get(edit.path) ?? ""))
+                  .map((edit) => edit.path),
+              ]),
+            );
+            preparedDraft = await preparePausedDraft({
+              workspaceRoot,
+              mode: draftMode,
+              selectedFile: draftSelectedFile,
+              targetFiles,
+              editedFiles: draftEditedFiles,
+              fromRev: draftFromRev,
+              toRev: draftToRev,
+              fromSession: priorSession?.sessionId,
+              commentReplies: effectiveCommentReplies,
+              comments: normalizedComments,
+              generalNote: parsed.data.generalNote,
+              verifiedPriorIds: draftVerifiedIds,
+            });
+          }
+
+          const writtenPaths = new Set<string>();
+          type RollbackEntry = {
+            relPath: string;
+            absPath: string;
+            prevContent: string | null;
+            writtenContent: string | null;
+            prevRecord: SavedWriteRecord | undefined;
+          };
+          const rollbackEntries: RollbackEntry[] = [];
+          const createdDirs: string[] = [];
+          const createdDirSet = new Set<string>();
+
+          const collectMissingParentDirs = async (fileAbsPath: string): Promise<void> => {
+            const missing: string[] = [];
+            let cur = path.dirname(fileAbsPath);
+            while (cur.length > workspaceRoot.length && cur.startsWith(workspaceRoot + path.sep)) {
+              if (createdDirSet.has(cur)) break;
+              try {
+                await fs.lstat(cur);
+                break;
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+                  missing.push(cur);
+                  cur = path.dirname(cur);
                 } else {
-                  const baseline = baselines.get(safe.relPath) ?? "";
-                  await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
-                  await fs.writeFile(safe.absPath, baseline, "utf8");
+                  break;
                 }
               }
-              savedOnDiskPaths.clear();
             }
-          } else if (shouldWrite) {
-            for (const edit of normalizedEdits) {
+            for (const dir of missing.reverse()) {
+              if (!createdDirSet.has(dir)) {
+                createdDirSet.add(dir);
+                createdDirs.push(dir);
+              }
+            }
+          };
+
+          const rollbackWorkspaceWrites = async (): Promise<void> => {
+            for (const entry of [...rollbackEntries].reverse()) {
+              try {
+                const disk = await readExistingTextFileSafe(entry.absPath, entry.relPath).catch(
+                  () => null,
+                );
+                const currentDisk = disk ? disk.content : null;
+                if (currentDisk !== entry.writtenContent) {
+                  savedWriteState.delete(entry.relPath);
+                  continue;
+                }
+                if (entry.prevContent === null) {
+                  await fs.unlink(entry.absPath).catch((err) => {
+                    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+                  });
+                  savedWriteState.delete(entry.relPath);
+                } else {
+                  await fs.mkdir(path.dirname(entry.absPath), { recursive: true });
+                  await fs.writeFile(entry.absPath, entry.prevContent, "utf8");
+                  if (entry.prevRecord) {
+                    await recordSavedWrite(
+                      entry.relPath,
+                      entry.absPath,
+                      entry.prevContent,
+                      entry.prevRecord.revertTarget,
+                    );
+                  } else {
+                    savedWriteState.delete(entry.relPath);
+                  }
+                }
+              } catch {
+                savedWriteState.delete(entry.relPath);
+              }
+            }
+            for (const dir of [...createdDirs].reverse()) {
+              await fs.rmdir(dir).catch(() => {});
+            }
+          };
+
+          const applySubmittedWrites = async (): Promise<void> => {
+            if (!shouldWrite) return;
+            for (const edit of submittedEdits) {
               const baseline = baselines.get(edit.path) ?? "";
               const safe = editSafes.get(edit.path)!;
-              const currentDisk = await history.readFileAtRevision(
-                safe.relPath,
-                WORKING_REV,
+              const diskRead = await readExistingTextFileSafe(safe.absPath, edit.path);
+              const currentDisk = diskRead.content;
+              const prevRecord = savedWriteState.get(edit.path);
+              const ownsDisk = await checkStillOwnsDisk(
+                safe.absPath,
+                prevRecord,
+                currentDisk,
               );
+
               if (
                 edit.content === baseline &&
                 existedBeforeSession.get(edit.path) === false
               ) {
-                if (currentDisk !== null) {
-                  await fs.unlink(safe.absPath).catch((err) => {
-                    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-                      throw err;
-                    }
-                  });
+                if (ownsDisk && prevRecord) {
+                  if (prevRecord.revertTarget === null) {
+                    await fs.unlink(safe.absPath).catch((err) => {
+                      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+                    });
+                    rollbackEntries.push({
+                      relPath: edit.path,
+                      absPath: safe.absPath,
+                      prevContent: currentDisk,
+                      writtenContent: null,
+                      prevRecord,
+                    });
+                  } else {
+                    await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
+                    await fs.writeFile(safe.absPath, prevRecord.revertTarget, "utf8");
+                    rollbackEntries.push({
+                      relPath: edit.path,
+                      absPath: safe.absPath,
+                      prevContent: currentDisk,
+                      writtenContent: prevRecord.revertTarget,
+                      prevRecord,
+                    });
+                  }
                 }
+                savedWriteState.delete(edit.path);
               } else if (currentDisk !== edit.content) {
+                await collectMissingParentDirs(safe.absPath);
+                const revertTarget = ownsDisk && prevRecord ? prevRecord.revertTarget : currentDisk;
                 await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
                 await fs.writeFile(safe.absPath, edit.content, "utf8");
+                rollbackEntries.push({
+                  relPath: edit.path,
+                  absPath: safe.absPath,
+                  prevContent: currentDisk,
+                  writtenContent: edit.content,
+                  prevRecord: ownsDisk ? prevRecord : undefined,
+                });
+                await recordSavedWrite(edit.path, safe.absPath, edit.content, revertTarget);
                 if (edit.content !== baseline) {
                   writtenPaths.add(edit.path);
                 }
@@ -1192,25 +1734,138 @@ export async function startSessionServer(
                 writtenPaths.add(edit.path);
               }
             }
+
+            // Mark recovered mid-session saves as written for reporting without rewriting them
+            for (const rec of recoveredEdits) {
+              const baseline = baselines.get(rec.path) ?? "";
+              if (rec.content !== baseline) {
+                writtenPaths.add(rec.path);
+              }
+            }
+          };
+
+          let pausedDraftId: string | undefined;
+          let pausedCommentCount: number | undefined;
+          let pausedVerifiedCount: number | undefined;
+          let revertedFileCount = 0;
+          let skippedRevertCount = 0;
+
+          if (action === "cancel") {
+            // Revert only files this session still owns on disk (matching content, mtime, and size),
+            // leaving externally modified or unsafe files untouched.
+            if (!options.noWrite && savedWriteState.size > 0) {
+              for (const [savedPath, record] of [...savedWriteState.entries()]) {
+                let safe: { absPath: string; relPath: string };
+                try {
+                  safe = await resolveSafePath(workspaceRoot, savedPath);
+                } catch {
+                  skippedRevertCount += 1;
+                  savedWriteState.delete(savedPath);
+                  continue;
+                }
+                const disk = await readExistingTextFileSafe(safe.absPath, savedPath).catch(
+                  () => null,
+                );
+                const ownsDisk = await checkStillOwnsDisk(
+                  safe.absPath,
+                  record,
+                  disk ? disk.content : null,
+                );
+                if (!ownsDisk) {
+                  skippedRevertCount += 1;
+                  savedWriteState.delete(savedPath);
+                  continue;
+                }
+                if (record.revertTarget === null) {
+                  let unlinked = false;
+                  try {
+                    await fs.unlink(safe.absPath);
+                    unlinked = true;
+                  } catch (err) {
+                    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+                  }
+                  if (unlinked) {
+                    revertedFileCount += 1;
+                  } else {
+                    skippedRevertCount += 1;
+                  }
+                } else {
+                  await fs.mkdir(path.dirname(safe.absPath), { recursive: true });
+                  await fs.writeFile(safe.absPath, record.revertTarget, "utf8");
+                  revertedFileCount += 1;
+                }
+                savedWriteState.delete(savedPath);
+              }
+            }
+          } else if (action === "pause" && preparedDraft) {
+            await withWorkspaceDraftLock(workspaceRoot, async (assertLockHeld) => {
+              await verifyDraftCasUnlocked(workspaceRoot, {
+                expectedDraftId: pauseExpectedDraftId,
+              });
+              try {
+                await applySubmittedWrites();
+                const savedDraft = await commitPreparedPausedDraftUnlocked(
+                  preparedDraft,
+                  async () => {
+                    await assertLockHeld();
+                    await verifyDraftCasUnlocked(workspaceRoot, {
+                      expectedDraftId: pauseExpectedDraftId,
+                    });
+                  },
+                );
+                pausedDraftId = savedDraft.id;
+                pausedCommentCount = savedDraft.comments.length;
+                pausedVerifiedCount = savedDraft.verifiedPriorIds.length;
+              } catch (writeErr) {
+                await rollbackWorkspaceWrites();
+                throw writeErr;
+              }
+            });
+          } else if (shouldWrite && submittedEdits.length > 0) {
+            try {
+              await applySubmittedWrites();
+            } catch (writeErr) {
+              await rollbackWorkspaceWrites();
+              throw writeErr;
+            }
+          } else if (shouldWrite) {
+            for (const rec of recoveredEdits) {
+              const baseline = baselines.get(rec.path) ?? "";
+              if (rec.content !== baseline) {
+                writtenPaths.add(rec.path);
+              }
+            }
           }
 
           const normalizedPayload: FinishPayload = {
             action,
             generalNote: parsed.data.generalNote,
-            edits: normalizedEdits,
+            edits: allEdits,
             comments: normalizedComments,
+            ...(parsed.data.pauseState ? { pauseState: parsed.data.pauseState } : {}),
+            ...(parsed.data.clearPausedDraftId
+              ? { clearPausedDraftId: parsed.data.clearPausedDraftId }
+              : {}),
+            ...(normalizedRestoredEditedFiles.length > 0
+              ? { restoredEditedFiles: normalizedRestoredEditedFiles }
+              : {}),
           };
 
           let snapshotId: string | undefined;
-          if (action !== "cancel" && !options.noWrite) {
+          let snapshotOk = true;
+
+          if (action !== "cancel" && action !== "pause" && !options.noWrite) {
+            snapshotOk = false;
             try {
               const savedSnapshot = await saveSessionSnapshot({
                 workspaceRoot,
                 history: baseHistory,
                 editedFiles: Array.from(
                   new Set([
+                    ...(resumedDraft?.editedFiles ?? []),
+                    ...normalizedRestoredEditedFiles,
                     ...writtenPaths,
-                    ...normalizedEdits.map((edit) => edit.path),
+                    ...allEdits.map((edit) => edit.path),
                   ]),
                 ),
                 targetFiles,
@@ -1218,6 +1873,7 @@ export async function startSessionServer(
                 generalNote: parsed.data.generalNote,
               });
               snapshotId = savedSnapshot.id;
+              snapshotOk = true;
             } catch (snapErr) {
               const msg =
                 snapErr instanceof Error ? snapErr.message : String(snapErr);
@@ -1233,14 +1889,19 @@ export async function startSessionServer(
             payload: normalizedPayload,
             writtenPaths,
             snapshotId,
+            pausedDraftId,
+            pausedCommentCount,
+            pausedVerifiedCount,
+            ...(action === "cancel" ? { revertedFileCount, skippedRevertCount } : {}),
           });
 
           if (action === "finish" || action === "save_only") {
+            let archiveOk = true;
             try {
               await archiveSession({
                 sessionId,
                 startedAt,
-                mode: options.mode,
+                mode: effectiveMode,
                 workspaceRoot,
                 fromRev: defaults.defaultFromRev,
                 toRev: defaults.defaultToRev,
@@ -1250,11 +1911,25 @@ export async function startSessionServer(
                 archiveEnabled: options.noArchive ? false : undefined,
               });
             } catch (archiveErr) {
+              archiveOk = false;
               const msg =
                 archiveErr instanceof Error
                   ? archiveErr.message
                   : String(archiveErr);
               console.error(`rovancs warning: failed to archive session: ${msg}`);
+            }
+
+            const targetClearDraftId = parsed.data.clearPausedDraftId;
+            if (targetClearDraftId && snapshotOk && archiveOk) {
+              try {
+                await deletePausedDraft(workspaceRoot, targetClearDraftId);
+              } catch (draftErr) {
+                const msg =
+                  draftErr instanceof Error ? draftErr.message : String(draftErr);
+                console.error(
+                  `rovancs warning: failed to clear paused draft: ${msg}`,
+                );
+              }
             }
           }
 
@@ -1298,11 +1973,22 @@ export async function startSessionServer(
         sendError(res, 403, err.message);
         return;
       }
-      if (err instanceof InvalidRevisionError) {
+      if (err instanceof InvalidRevisionError || err instanceof InvalidDraftError) {
         sendError(res, 400, err.message);
         return;
       }
-      if (err instanceof PayloadTooLargeError) {
+      if (err instanceof DraftConflictError) {
+        sendJson(res, 409, {
+          error: err.message,
+          ...(err.currentDraftId ? { currentDraftId: err.currentDraftId } : {}),
+        });
+        return;
+      }
+      if (err instanceof DraftBusyError) {
+        sendError(res, 503, err.message);
+        return;
+      }
+      if (err instanceof PayloadTooLargeError || err instanceof DraftTooLargeError) {
         sendError(res, 413, err.message);
         return;
       }

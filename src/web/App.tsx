@@ -5,6 +5,7 @@ import type {
   DiffFileResponse,
   DocumentState,
   FinishFileEdit,
+  PausedSessionDraft,
   PriorCommentItem,
   SessionFinishAction,
   SessionInitPayload,
@@ -13,6 +14,8 @@ import type {
   TreeFileEntry,
 } from "../shared/types.js";
 import {
+  ApiError,
+  discardPausedDraft,
   fetchFile,
   fetchFileDiff,
   fetchRevisionDiffSummary,
@@ -194,8 +197,18 @@ export function App() {
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
 
-  // Comments & general note
+  // Comments, prior verification & general note
   const [comments, setComments] = useState<CommentItem[]>([]);
+  const [verifiedPriorIds, setVerifiedPriorIds] = useState<Set<string>>(() => new Set());
+  const [pausedDraftBanner, setPausedDraftBanner] = useState<PausedSessionDraft | null>(null);
+  const [resumeWarning, setResumeWarning] = useState<string | null>(null);
+  const [consumedDraftId, setConsumedDraftId] = useState<string | null>(null);
+  const [unconsumedDraftId, setUnconsumedDraftId] = useState<string | null>(null);
+  const [restoredEditedFiles, setRestoredEditedFiles] = useState<string[]>([]);
+  const [hasDirtyInlineEdit, setHasDirtyInlineEdit] = useState(false);
+  const [discardingDraft, setDiscardingDraft] = useState(false);
+  const resumedSelectedFileRef = useRef<string | null>(null);
+  const reviewWorkingContentsRef = useRef<Map<string, string>>(new Map());
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
   const [jumpRequest, setJumpRequest] = useState<EditorJumpRequest | null>(null);
   const [diffJumpRequest, setDiffJumpRequest] = useState<DiffJumpRequest | null>(null);
@@ -214,6 +227,13 @@ export function App() {
   const savedToastTimerRef = useRef<number | null>(null);
 
   const submitting = submittingAction !== null;
+
+  useEffect(() => {
+    const el = workspaceRef.current;
+    if (el) {
+      el.inert = submitting;
+    }
+  }, [submitting]);
 
   const baseContentsRef = useRef(baseContents);
   baseContentsRef.current = baseContents;
@@ -543,12 +563,48 @@ export function App() {
         setToRev(payload.defaultToRev);
         const first = payload.initialFile ?? payload.targetFiles[0] ?? payload.files[0]?.path ?? null;
         setSelectedFile(first);
-        if (
-          payload.priorSession &&
-          payload.priorSession.comments.length > 0 &&
-          getViewportWidth() >= NARROW_OVERLAY_MAX_WIDTH
-        ) {
-          setRightCollapsed(false);
+        if (payload.resumedDraft) {
+          if (payload.resumedDraft.selectedFile) {
+            resumedSelectedFileRef.current = payload.resumedDraft.selectedFile;
+          }
+          setComments(payload.resumedDraft.comments);
+          setGeneralNote(payload.resumedDraft.generalNote ?? "");
+          const priorMatches = Boolean(
+            payload.resumedDraft.fromSession &&
+              payload.priorSession?.sessionId === payload.resumedDraft.fromSession,
+          );
+          const validPriorIds = new Set(payload.priorSession?.comments.map((c) => c.id) ?? []);
+          setVerifiedPriorIds(
+            priorMatches
+              ? new Set(payload.resumedDraft.verifiedPriorIds.filter((id) => validPriorIds.has(id)))
+              : new Set(),
+          );
+          if (payload.resumeWarning) {
+            setResumeWarning(payload.resumeWarning);
+            // Fallback resume could not restore full snapshot/range context — protect original draft
+            setUnconsumedDraftId(payload.resumedDraft.id);
+          } else {
+            setConsumedDraftId(payload.resumedDraft.id);
+          }
+          if (
+            (payload.resumedDraft.comments.length > 0 ||
+              Boolean(payload.resumedDraft.generalNote?.trim()) ||
+              (payload.priorSession && payload.priorSession.comments.length > 0)) &&
+            getViewportWidth() >= NARROW_OVERLAY_MAX_WIDTH
+          ) {
+            setRightCollapsed(false);
+          }
+        } else {
+          if (payload.pausedDraft) {
+            setPausedDraftBanner(payload.pausedDraft);
+          }
+          if (
+            payload.priorSession &&
+            payload.priorSession.comments.length > 0 &&
+            getViewportWidth() >= NARROW_OVERLAY_MAX_WIDTH
+          ) {
+            setRightCollapsed(false);
+          }
         }
       })
       .catch((err: unknown) => {
@@ -609,6 +665,46 @@ export function App() {
             draftContentsRef.current = nextDraft;
             setDraftContents(nextDraft);
           }
+
+          // Re-anchor any restored span comments if the file changed on disk while paused.
+          // Preserve the original quote/context when an exact quote match is no longer present.
+          setComments((prev) => {
+            let changed = false;
+            const next = prev.map((c) => {
+              if (c.filePath !== filePath || c.anchor.kind !== "span") return c;
+              const from = c.anchor.from ?? 0;
+              const to = c.anchor.to ?? from;
+              if (
+                from >= 0 &&
+                to <= normalizedCurrent.length &&
+                normalizedCurrent.slice(from, to) === c.anchor.quote
+              ) {
+                return c;
+              }
+              const relocated = relocateSpanInText(normalizedCurrent, c.anchor);
+              if (
+                !c.anchor.quote ||
+                normalizedCurrent.slice(relocated.from, relocated.to) !== c.anchor.quote
+              ) {
+                return c;
+              }
+              const recomputed = buildSpanAnchor(
+                normalizedCurrent,
+                relocated.from,
+                relocated.to,
+                c.anchor.quote,
+              );
+              changed = true;
+              return {
+                ...c,
+                anchor: {
+                  ...c.anchor,
+                  ...recomputed,
+                },
+              };
+            });
+            return changed ? next : prev;
+          });
 
           return {
             ...rawDoc,
@@ -740,9 +836,20 @@ export function App() {
     if (pending && pending.fromRev === fromRev && pending.toRev === toRev) {
       return;
     }
+    if (
+      selectedFile &&
+      resumedSelectedFileRef.current === selectedFile &&
+      !effectiveReviewEntries.some((f) => f.path === selectedFile)
+    ) {
+      resumedSelectedFileRef.current = null;
+      setReviewShowAllFiles(true);
+      return;
+    }
     if (effectiveReviewEntries.length === 0) return;
     if (!selectedFile || !effectiveReviewEntries.some((f) => f.path === selectedFile)) {
       setSelectedFile(effectiveReviewEntries[0].path);
+    } else if (resumedSelectedFileRef.current === selectedFile) {
+      resumedSelectedFileRef.current = null;
     }
   }, [
     mode,
@@ -789,6 +896,13 @@ export function App() {
       .then((res) => {
         if (cancelled) return;
         setDiffData(res);
+        if (!res.isBinary) {
+          if (toRev === "working" && res.newContent != null) {
+            reviewWorkingContentsRef.current.set(res.path, normalizeLineEndings(res.newContent));
+          } else if (fromRev === "working" && res.oldContent != null) {
+            reviewWorkingContentsRef.current.set(res.path, normalizeLineEndings(res.oldContent));
+          }
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -824,7 +938,10 @@ export function App() {
   }, [comments]);
 
   const hasUnsavedWork =
-    unsavedDiskFiles.size > 0 || comments.length > 0 || generalNote.trim().length > 0;
+    unsavedDiskFiles.size > 0 ||
+    comments.length > 0 ||
+    generalNote.trim().length > 0 ||
+    verifiedPriorIds.size > 0;
 
   useEffect(() => {
     if (sessionResult) return;
@@ -903,6 +1020,9 @@ export function App() {
       const next = prev.map((c) => {
         if (c.filePath !== filePath || c.anchor.kind !== "span") return c;
         const relocated = relocateSpanInText(base, c.anchor);
+        if (c.anchor.quote && base.slice(relocated.from, relocated.to) !== c.anchor.quote) {
+          return c;
+        }
         const recomputed = buildSpanAnchor(base, relocated.from, relocated.to, c.anchor.quote);
         if (
           c.anchor.from === recomputed.from &&
@@ -971,8 +1091,17 @@ export function App() {
           nonce: (prev?.nonce ?? 0) + 1,
         }));
       } else {
-        const targetFromRev = comment.anchor.fromRev ?? fromRev;
-        const targetToRev = comment.anchor.toRev ?? toRev;
+        const isRevAvailable = (rev: string | undefined): rev is string => {
+          if (!rev) return false;
+          if (!rev.startsWith("snapshot:")) return true;
+          return Boolean(session?.revisions.some((r) => r.id === rev));
+        };
+        const targetFromRev = isRevAvailable(comment.anchor.fromRev)
+          ? comment.anchor.fromRev
+          : fromRev;
+        const targetToRev = isRevAvailable(comment.anchor.toRev)
+          ? comment.anchor.toRev
+          : toRev;
         const willFetchSummary =
           canReview &&
           (mode !== "review" || targetFromRev !== fromRev || targetToRev !== toRev);
@@ -1002,7 +1131,7 @@ export function App() {
         }
       }
     },
-    [canReview, mode, fromRev, toRev, enterReviewMode, isOverlayMode],
+    [canReview, mode, fromRev, toRev, enterReviewMode, isOverlayMode, session?.revisions],
   );
 
   const handleJumpToPriorComment = useCallback(
@@ -1090,8 +1219,10 @@ export function App() {
     try {
       const response = await saveDrafts({ edits });
       const savedPaths = response.result.savedPaths;
+      const reconciled = response.result.reconciledContents ?? {};
+      const reconciledPaths = Object.keys(reconciled);
       setHasSavedToDisk(response.result.hasSavedToDisk);
-      if (savedPaths.length > 0) {
+      if (savedPaths.length > 0 || reconciledPaths.length > 0) {
         setSaveSeq((s) => s + 1);
       }
       setDiskContents((prev) => {
@@ -1104,11 +1235,22 @@ export function App() {
             changed = true;
           }
         }
+        for (const [recPath, actualDisk] of Object.entries(reconciled)) {
+          const normalized = normalizeLineEndings(actualDisk);
+          if (next.get(recPath) !== normalized) {
+            next.set(recPath, normalized);
+            changed = true;
+          }
+        }
         if (!changed) return prev;
         diskContentsRef.current = next;
         return next;
       });
-      if (savedPaths.length > 0) {
+      if (reconciledPaths.length > 0) {
+        setSubmitError(
+          `Kept or restored external disk changes for ${reconciledPaths.join(", ")} instead of deleting them.`,
+        );
+      } else if (savedPaths.length > 0) {
         setSavedToast(true);
         if (savedToastTimerRef.current !== null) window.clearTimeout(savedToastTimerRef.current);
         savedToastTimerRef.current = window.setTimeout(() => setSavedToast(false), 1800);
@@ -1149,35 +1291,118 @@ export function App() {
         if (!ok) return;
       }
 
+      if (action === "pause" && session?.noWrite && unsavedDiskFiles.size > 0) {
+        setSubmitError(
+          "Cannot pause with unsaved file edits in --no-write mode — revert edits or use Send.",
+        );
+        return;
+      }
+
+      if (action === "pause") {
+        const openComposers = Array.from(
+          document.querySelectorAll<HTMLTextAreaElement>('textarea[data-draft-composer="true"]'),
+        );
+        if (hasDirtyInlineEdit || openComposers.some((el) => el.value.trim().length > 0)) {
+          const ok = window.confirm(
+            "You have an unsubmitted comment or note edit open. Pause anyway and discard that unsubmitted text? (Click Cancel to save it first.)",
+          );
+          if (!ok) return;
+        }
+      }
+
+      const existingUnconsumedId = pausedDraftBanner?.id ?? unconsumedDraftId;
+      let expectedPauseDraftId: string | null = consumedDraftId ?? null;
+      if (action === "pause" && existingUnconsumedId) {
+        const ok = window.confirm(
+          "Replace your existing paused draft for this workspace with this session?",
+        );
+        if (!ok) return;
+        expectedPauseDraftId = existingUnconsumedId;
+      }
+
       setSubmittingAction(action);
       setSubmitError(null);
 
       try {
         const edits: FinishFileEdit[] = [];
-        if (action === "finish" || action === "save_only") {
+        if (action === "finish" || action === "save_only" || action === "pause") {
           for (const [filePath, draft] of draftContentsRef.current.entries()) {
             const base = baseContentsRef.current.get(filePath);
             const disk = diskContentsRef.current.get(filePath);
-            if (
-              (base !== undefined && draft !== base) ||
-              (disk !== undefined && draft !== disk)
-            ) {
+            // Send only files with unsaved in-memory edits (files already saved via /api/save
+            // and untouched since are recovered from disk by the server without clobbering external edits).
+            const differsFromDisk =
+              disk !== undefined ? draft !== disk : base !== undefined && draft !== base;
+            if (differsFromDisk) {
               edits.push({ path: filePath, content: toWireContent(filePath, draft) });
             }
           }
         }
 
         const finalComments =
-          action === "finish"
-            ? resolveFinalCommentAnchors(comments, (path) => draftContentsRef.current.get(path))
+          action === "finish" || action === "pause"
+            ? resolveFinalCommentAnchors(
+                comments,
+                (path) =>
+                  draftContentsRef.current.get(path) ??
+                  reviewWorkingContentsRef.current.get(path),
+              )
             : [];
 
-        const response = await finishSession({
-          action,
-          generalNote: action === "finish" && generalNote.trim() ? generalNote.trim() : undefined,
-          edits,
-          comments: finalComments,
-        });
+        const submitPayload = (overrideExpectedDraftId?: string | null) =>
+          finishSession({
+            action,
+            generalNote:
+              (action === "finish" || action === "pause") && generalNote.trim()
+                ? generalNote.trim()
+                : undefined,
+            edits,
+            comments: finalComments,
+            ...(action === "pause"
+              ? {
+                  pauseState: {
+                    mode,
+                    selectedFile,
+                    fromRev,
+                    toRev,
+                    verifiedPriorIds: Array.from(verifiedPriorIds),
+                    expectedDraftId:
+                      overrideExpectedDraftId !== undefined
+                        ? overrideExpectedDraftId
+                        : expectedPauseDraftId,
+                  },
+                }
+              : {}),
+            ...((action === "finish" || action === "save_only") && consumedDraftId
+              ? { clearPausedDraftId: consumedDraftId }
+              : {}),
+            ...((action === "finish" || action === "save_only" || action === "pause") &&
+            restoredEditedFiles.length > 0
+              ? { restoredEditedFiles }
+              : {}),
+          });
+
+        let response;
+        try {
+          response = await submitPayload();
+        } catch (err: unknown) {
+          if (
+            action === "pause" &&
+            err instanceof ApiError &&
+            err.status === 409 &&
+            err.currentDraftId
+          ) {
+            const ok = window.confirm(
+              "A newer paused draft was saved in another session for this workspace. Replace it with this session?",
+            );
+            if (!ok) {
+              return;
+            }
+            response = await submitPayload(err.currentDraftId);
+          } else {
+            throw err;
+          }
+        }
 
         sessionCompletedRef.current = true;
         setHelpOpen(false);
@@ -1194,8 +1419,162 @@ export function App() {
         setSubmittingAction(null);
       }
     },
-    [submitting, saving, sessionResult, session?.noWrite, hasSavedToDisk, comments, generalNote, autoClose, toWireContent],
+    [
+      submitting,
+      saving,
+      sessionResult,
+      session?.noWrite,
+      hasSavedToDisk,
+      unsavedDiskFiles.size,
+      pausedDraftBanner,
+      unconsumedDraftId,
+      comments,
+      generalNote,
+      autoClose,
+      toWireContent,
+      mode,
+      selectedFile,
+      fromRev,
+      toRev,
+      verifiedPriorIds,
+      consumedDraftId,
+      restoredEditedFiles,
+      hasDirtyInlineEdit,
+    ],
   );
+
+  const handleToggleVerifiedPrior = useCallback((id: string) => {
+    setVerifiedPriorIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleRestorePausedDraft = useCallback(() => {
+    const draft = pausedDraftBanner;
+    if (!draft || !session) return;
+
+    setComments((prev) => {
+      const existingIds = new Set(prev.map((c) => c.id));
+      const additions = draft.comments
+        .filter((c) => !existingIds.has(c.id))
+        .map((c) => {
+          if (c.anchor.kind !== "span") return c;
+          const loaded = draftContentsRef.current.get(c.filePath);
+          if (loaded === undefined) return c;
+          const from = c.anchor.from ?? 0;
+          const to = c.anchor.to ?? from;
+          if (from >= 0 && to <= loaded.length && loaded.slice(from, to) === c.anchor.quote) {
+            return c;
+          }
+          const relocated = relocateSpanInText(loaded, c.anchor);
+          if (
+            !c.anchor.quote ||
+            loaded.slice(relocated.from, relocated.to) !== c.anchor.quote
+          ) {
+            return c;
+          }
+          const recomputed = buildSpanAnchor(loaded, relocated.from, relocated.to, c.anchor.quote);
+          return {
+            ...c,
+            anchor: {
+              ...c.anchor,
+              ...recomputed,
+            },
+          };
+        });
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+    if (draft.generalNote?.trim()) {
+      const draftNote = draft.generalNote.trim();
+      setGeneralNote((prev) => {
+        const current = prev.trim();
+        if (!current) return draftNote;
+        if (current === draftNote || current.includes(draftNote)) return prev;
+        return `${current}\n\n${draftNote}`;
+      });
+    }
+    const priorMatches =
+      !draft.fromSession || session.priorSession?.sessionId === draft.fromSession;
+    if (
+      priorMatches &&
+      draft.fromSession &&
+      session.priorSession &&
+      draft.verifiedPriorIds.length > 0
+    ) {
+      const validIds = new Set(session.priorSession.comments.map((c) => c.id));
+      setVerifiedPriorIds((prev) => {
+        const next = new Set(prev);
+        for (const id of draft.verifiedPriorIds) {
+          if (validIds.has(id)) next.add(id);
+        }
+        return next;
+      });
+    }
+    if (
+      draft.selectedFile &&
+      (session.files.some((f) => f.path === draft.selectedFile) ||
+        draft.comments.some((c) => c.filePath === draft.selectedFile))
+    ) {
+      resumedSelectedFileRef.current = draft.selectedFile;
+      setSelectedFile(draft.selectedFile);
+    }
+    const availableRevs = new Set([
+      "working",
+      "staged",
+      "EMPTY",
+      ...session.revisions.map((r) => r.id),
+    ]);
+    const revsRestored = availableRevs.has(draft.fromRev) && availableRevs.has(draft.toRev);
+    if (revsRestored) {
+      setFromRev(draft.fromRev);
+      setToRev(draft.toRev);
+    }
+    if (draft.mode === "review" && canReview) {
+      setMode("review");
+    } else if (draft.mode === "edit") {
+      setMode("edit");
+    }
+    if (draft.editedFiles && draft.editedFiles.length > 0) {
+      setRestoredEditedFiles((prev) => Array.from(new Set([...prev, ...draft.editedFiles!])));
+    }
+    // Only mark the saved draft consumed if all required snapshot/range context was restored;
+    // otherwise remember it as unconsumed so Pause still asks before overwriting and Finish leaves it intact.
+    if (priorMatches && (draft.mode === "edit" || revsRestored)) {
+      setConsumedDraftId(draft.id);
+      setUnconsumedDraftId(null);
+    } else {
+      setUnconsumedDraftId(draft.id);
+    }
+    setPausedDraftBanner(null);
+    if (
+      (draft.comments.length > 0 || Boolean(draft.generalNote?.trim())) &&
+      getViewportWidth() >= NARROW_OVERLAY_MAX_WIDTH
+    ) {
+      setRightCollapsed(false);
+    }
+  }, [pausedDraftBanner, session, canReview]);
+
+  const handleDiscardPausedDraft = useCallback(async () => {
+    if (discardingDraft) return;
+    const draftId = pausedDraftBanner?.id;
+    if (!draftId) return;
+    setDiscardingDraft(true);
+    try {
+      await discardPausedDraft(draftId);
+      setPausedDraftBanner(null);
+      setUnconsumedDraftId((prev) => (prev === draftId ? null : prev));
+    } catch (err: unknown) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiscardingDraft(false);
+    }
+  }, [discardingDraft, pausedDraftBanner?.id]);
 
   // Global keyboard shortcuts: Cmd+S, ? (help), Esc (dismiss overlays/drawers)
   useEffect(() => {
@@ -1609,6 +1988,19 @@ export function App() {
                   ? `Save (${unsavedDiskFiles.size})`
                   : "Save"}
           </button>
+          <button
+            type="button"
+            className="tx-btn tx-btn-secondary"
+            disabled={submitting || saving}
+            onClick={() => void handleFinish("pause")}
+            title={
+              session.noWrite
+                ? "Save draft notes and review progress locally to continue later (--no-write)"
+                : "Save edits, draft notes, and review progress locally to continue later"
+            }
+          >
+            {submittingAction === "pause" ? "Pausing…" : "Pause"}
+          </button>
           {!session.noWrite && (
             <button
               type="button"
@@ -1676,7 +2068,11 @@ export function App() {
         </div>
       </header>
 
-      <div className="tx-workspace" ref={workspaceRef}>
+      <div
+        className={submitting ? "tx-workspace is-submitting" : "tx-workspace"}
+        aria-busy={submitting || undefined}
+        ref={workspaceRef}
+      >
         {hasOpenOverlayDrawer && (
           <div
             className="tx-drawer-backdrop"
@@ -1717,6 +2113,69 @@ export function App() {
         )}
 
         <main className="tx-center">
+          {pausedDraftBanner && (
+            <div className="tx-draft-banner" role="status">
+              <span className="tx-draft-banner-text">
+                Paused draft from{" "}
+                {new Date(pausedDraftBanner.pausedAt).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}
+                {(() => {
+                  const parts: string[] = [];
+                  if (pausedDraftBanner.comments.length > 0) {
+                    parts.push(
+                      `${pausedDraftBanner.comments.length} note${pausedDraftBanner.comments.length === 1 ? "" : "s"}`,
+                    );
+                  }
+                  if (pausedDraftBanner.verifiedPriorIds.length > 0) {
+                    parts.push(`${pausedDraftBanner.verifiedPriorIds.length} verified`);
+                  }
+                  if (pausedDraftBanner.generalNote?.trim()) {
+                    parts.push("general note");
+                  }
+                  return parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
+                })()}
+                {pausedDraftBanner.fromSession &&
+                  session.priorSession?.sessionId !== pausedDraftBanner.fromSession && (
+                    <span className="tx-draft-banner-hint">
+                      {" "}
+                      (use <code>rovancs resume</code> for full snapshot diff)
+                    </span>
+                  )}
+              </span>
+              <div className="tx-draft-banner-actions">
+                <button
+                  type="button"
+                  className="tx-btn tx-btn-secondary tx-draft-banner-btn"
+                  onClick={handleRestorePausedDraft}
+                  disabled={discardingDraft}
+                >
+                  Restore
+                </button>
+                <button
+                  type="button"
+                  className="tx-btn tx-btn-ghost tx-draft-banner-btn"
+                  onClick={() => void handleDiscardPausedDraft()}
+                  disabled={discardingDraft}
+                >
+                  {discardingDraft ? "Discarding…" : "Discard"}
+                </button>
+              </div>
+            </div>
+          )}
+          {resumeWarning && (
+            <div className="tx-draft-banner is-warning" role="status">
+              <span className="tx-draft-banner-text">{resumeWarning}</span>
+              <button
+                type="button"
+                className="tx-btn tx-btn-ghost tx-draft-banner-btn"
+                onClick={() => setResumeWarning(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {mode === "edit" ? (
             !selectedFile ? (
               <div className="tx-empty-state">
@@ -1799,6 +2258,8 @@ export function App() {
         <CommentsPanel
           comments={comments}
           priorSession={session.priorSession}
+          verifiedPriorIds={verifiedPriorIds}
+          onToggleVerifiedPrior={handleToggleVerifiedPrior}
           selectedFile={selectedFile}
           activeCommentId={activeCommentId}
           editedFileCount={dirtyFiles.size}
@@ -1808,6 +2269,7 @@ export function App() {
           onJumpToPriorComment={handleJumpToPriorComment}
           onUpdateComment={handleUpdateComment}
           onDeleteComment={handleDeleteComment}
+          onDirtyInlineEditChange={setHasDirtyInlineEdit}
           collapsed={rightCollapsed}
           onCollapse={() => setRightCollapsed(true)}
           width={rightWidth}
@@ -1821,7 +2283,8 @@ export function App() {
         <FinishSummary
           result={sessionResult}
           noWrite={session.noWrite}
-          revertedSavedFiles={sessionResult.action === "cancel" && hasSavedToDisk}
+          revertedFileCount={sessionResult.revertedFileCount ?? 0}
+          skippedRevertCount={sessionResult.skippedRevertCount ?? 0}
           autoClose={autoClose}
           autoCloseCountdown={autoCloseCountdown}
           autoCloseBlocked={autoCloseBlocked}

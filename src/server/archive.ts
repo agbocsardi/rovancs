@@ -448,7 +448,7 @@ export function extractArchiveHunks(
 export async function archiveSession(
   input: ArchiveSessionInput,
 ): Promise<string | null> {
-  if (input.payload.action === "cancel") {
+  if (input.payload.action === "cancel" || input.payload.action === "pause") {
     return null;
   }
 

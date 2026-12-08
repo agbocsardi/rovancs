@@ -823,6 +823,7 @@ export function wrapHistoryWithSnapshot(
 
     async resolveRevisionId(revId: string): Promise<string | null> {
       if (isThisSnapshotRev(revId)) {
+        await resolveFallbackHeadCommit();
         return snapshotRev;
       }
       return base.resolveRevisionId(revId);

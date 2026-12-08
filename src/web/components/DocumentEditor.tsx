@@ -88,13 +88,16 @@ interface AnchorsFieldState {
 function buildAnchorDecorations(
   spans: AnchorSpan[],
   activeId: string | null,
-  docLength: number,
+  doc: { length: number; sliceString: (from: number, to?: number) => string },
 ): DecorationSet {
+  const docLength = doc.length;
   const ranges: { from: number; to: number; deco: Decoration }[] = [];
   for (const span of spans) {
     const from = Math.max(0, Math.min(span.from, docLength));
     const to = Math.max(from, Math.min(span.to, docLength));
     if (to <= from) continue;
+    // Skip highlighting stale restored spans whose quote no longer matches the text here
+    if (span.quote && doc.sliceString(from, to) !== span.quote) continue;
     const isActive = span.id === activeId;
     ranges.push({
       from,
@@ -194,7 +197,7 @@ const anchorsField = StateField.define<AnchorsFieldState>({
     return {
       spans,
       activeId,
-      decorations: buildAnchorDecorations(spans, activeId, tr.newDoc.length),
+      decorations: buildAnchorDecorations(spans, activeId, tr.newDoc),
     };
   },
   provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
@@ -531,11 +534,30 @@ export function DocumentEditor({
 
               const fieldState = update.state.field(anchorsField);
               if (fieldState.spans.length > 0) {
-                onSyncAnchorsRef.current(
-                  filePathRef.current,
-                  fieldState.spans.map((s) => ({ id: s.id, from: s.from, to: s.to })),
-                  nextDoc,
+                const prevSpansById = new Map(
+                  update.startState.field(anchorsField).spans.map((s) => [s.id, s]),
                 );
+                const prevDoc = update.startState.doc;
+                const syncable = fieldState.spans.filter((s) => {
+                  const prev = prevSpansById.get(s.id);
+                  if (!prev || !prev.quote) return true;
+                  const boundedFrom = Math.max(0, Math.min(prev.from, prevDoc.length));
+                  const boundedTo = Math.max(boundedFrom, Math.min(prev.to, prevDoc.length));
+                  // Do not overwrite an already-unmatched restored quote (including EOF-clamped spans)
+                  if (prevDoc.sliceString(boundedFrom, boundedTo) === prev.quote) {
+                    return true;
+                  }
+                  const nextFrom = Math.max(0, Math.min(s.from, nextDoc.length));
+                  const nextTo = Math.max(nextFrom, Math.min(s.to, nextDoc.length));
+                  return nextDoc.slice(nextFrom, nextTo) === prev.quote;
+                });
+                if (syncable.length > 0) {
+                  onSyncAnchorsRef.current(
+                    filePathRef.current,
+                    syncable.map((s) => ({ id: s.id, from: s.from, to: s.to })),
+                    nextDoc,
+                  );
+                }
               }
             }
           }
@@ -607,8 +629,11 @@ export function DocumentEditor({
         suppressingExternalSyncRef.current = false;
       }
 
-      if (relocatedSpans.length > 0) {
-        onSyncAnchorsRef.current(filePath, relocatedSpans, content);
+      const syncableRelocated = relocatedSpans.filter(
+        (s) => !s.quote || content.slice(s.from, s.to) === s.quote,
+      );
+      if (syncableRelocated.length > 0) {
+        onSyncAnchorsRef.current(filePath, syncableRelocated, content);
       }
     }
   }, [content, filePath, showMyDiff]);
@@ -830,6 +855,7 @@ export function DocumentEditor({
               </blockquote>
               <textarea
                 ref={composerInputRef}
+                data-draft-composer="true"
                 className="tx-textarea"
                 rows={3}
                 placeholder="Add a comment…"

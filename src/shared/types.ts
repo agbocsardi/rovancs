@@ -81,6 +81,25 @@ export interface PriorSessionContext {
   comments: PriorCommentItem[];
 }
 
+export interface PausedSessionDraft {
+  schemaVersion: 1;
+  id: string;
+  pausedAt: string;
+  workspaceRoot: string;
+  mode: SessionMode;
+  selectedFile: string | null;
+  targetFiles: string[];
+  /** Paths edited before pausing (for snapshot priority on resume in large non-git workspaces). */
+  editedFiles?: string[];
+  fromRev: string;
+  toRev: string;
+  fromSession?: string;
+  commentReplies?: Record<string, string>;
+  comments: CommentItem[];
+  generalNote?: string;
+  verifiedPriorIds: string[];
+}
+
 export interface SessionInitPayload {
   sessionId: string;
   mode: SessionMode;
@@ -97,6 +116,12 @@ export interface SessionInitPayload {
   defaultFromRev: string;
   defaultToRev: string;
   priorSession?: PriorSessionContext;
+  /** Present when launched with resume=true: UI auto-restores this paused draft. */
+  resumedDraft?: PausedSessionDraft;
+  /** Present on a normal launch when a paused draft exists on disk for this workspace. */
+  pausedDraft?: PausedSessionDraft;
+  /** Optional non-fatal warning when resuming (e.g. prior snapshot expired). */
+  resumeWarning?: string;
 }
 
 export interface DiffFileResponse {
@@ -121,13 +146,29 @@ export interface FinishFileEdit {
   content: string;
 }
 
-export type SessionFinishAction = "finish" | "save_only" | "cancel";
+export type SessionFinishAction = "finish" | "save_only" | "pause" | "cancel";
+
+export interface PauseStatePayload {
+  mode: SessionMode;
+  selectedFile: string | null;
+  fromRev: string;
+  toRev: string;
+  verifiedPriorIds: string[];
+  /** Expected on-disk draft ID (or null if caller expects no existing draft) for CAS protection. */
+  expectedDraftId?: string | null;
+}
 
 export interface FinishPayload {
   action: SessionFinishAction;
   generalNote?: string;
   edits: FinishFileEdit[];
   comments: CommentItem[];
+  /** Sent when action === "pause" to persist review/edit state for later resumption. */
+  pauseState?: PauseStatePayload;
+  /** Sent on finish/save_only with the exact paused draft ID consumed by this session. */
+  clearPausedDraftId?: string;
+  /** Touched file paths carried forward from a banner-restored draft for snapshot priority. */
+  restoredEditedFiles?: string[];
 }
 
 export interface SavePayload {
@@ -137,6 +178,8 @@ export interface SavePayload {
 export interface SaveResult {
   savedPaths: string[];
   hasSavedToDisk: boolean;
+  /** Paths whose actual on-disk content differs from the submitted buffer (e.g. restored another session's save instead of unlinking). */
+  reconciledContents?: Record<string, string>;
 }
 
 export interface FileDiffSummary {
@@ -155,4 +198,9 @@ export interface SessionResult {
   comments: CommentItem[];
   formattedReport: string;
   snapshotId?: string;
+  pausedDraftId?: string;
+  pausedCommentCount?: number;
+  pausedVerifiedCount?: number;
+  revertedFileCount?: number;
+  skippedRevertCount?: number;
 }

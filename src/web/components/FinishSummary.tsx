@@ -4,7 +4,8 @@ import type { SessionResult } from "../../shared/types.js";
 export interface FinishSummaryProps {
   result: SessionResult;
   noWrite?: boolean;
-  revertedSavedFiles?: boolean;
+  revertedFileCount?: number;
+  skippedRevertCount?: number;
   autoClose: boolean;
   autoCloseCountdown: number | null;
   autoCloseBlocked?: boolean;
@@ -15,7 +16,8 @@ export interface FinishSummaryProps {
 export function FinishSummary({
   result,
   noWrite = false,
-  revertedSavedFiles = false,
+  revertedFileCount = 0,
+  skippedRevertCount = 0,
   autoClose,
   autoCloseCountdown,
   autoCloseBlocked = false,
@@ -35,11 +37,13 @@ export function FinishSummary({
 
   const isCancelled = result.action === "cancel";
   const isSaveOnly = result.action === "save_only";
+  const isPaused = result.action === "pause";
   const editedFiles = result.editedFiles;
   const writtenFilesCount = editedFiles.filter((f) => f.written).length;
   const isNoWriteFinish =
     !isCancelled &&
     !isSaveOnly &&
+    !isPaused &&
     (noWrite || (editedFiles.length > 0 && writtenFilesCount === 0));
   const allWritten = !isNoWriteFinish && editedFiles.length === writtenFilesCount;
 
@@ -63,27 +67,41 @@ export function FinishSummary({
     <div className="tx-overlay-backdrop" role="dialog" aria-modal="true" aria-label="Session complete">
       <div className="tx-finish-card">
         <div className="tx-finish-header">
-          <div className={`tx-finish-status-dot ${isCancelled ? "is-cancel" : "is-finish"}`} />
+          <div
+            className={`tx-finish-status-dot ${
+              isCancelled ? "is-cancel" : isPaused ? "is-pause" : "is-finish"
+            }`}
+          />
           <div>
             <h2 className="tx-finish-title">
               {isCancelled
                 ? "Session cancelled"
-                : isSaveOnly
-                  ? "Saved to disk"
-                  : isNoWriteFinish
-                    ? "Sent to agent (--no-write)"
-                    : "Saved & sent to agent"}
+                : isPaused
+                  ? "Session paused"
+                  : isSaveOnly
+                    ? "Saved to disk"
+                    : isNoWriteFinish
+                      ? "Sent to agent (--no-write)"
+                      : "Saved & sent to agent"}
             </h2>
             <p className="tx-finish-subtitle">
               {isCancelled
-                ? revertedSavedFiles
-                  ? "Session cancelled and changes saved during this session were reverted on disk. You can safely close this tab."
-                  : "No changes were sent. You can safely close this tab."
-                : isSaveOnly
-                  ? "Your edits have been saved to disk without requesting another agent turn."
-                  : isNoWriteFinish
-                    ? "Edits and annotations were sent to the agent without modifying files on disk."
-                    : "Your edits and annotations have been saved and delivered — you can close this tab."}
+                ? revertedFileCount > 0 && skippedRevertCount > 0
+                  ? `Session cancelled. Reverted ${revertedFileCount} saved ${revertedFileCount === 1 ? "file" : "files"}; left ${skippedRevertCount} ${skippedRevertCount === 1 ? "file" : "files"} changed or removed outside this session untouched. You can safely close this tab.`
+                  : revertedFileCount > 0
+                    ? `Session cancelled and ${revertedFileCount} ${revertedFileCount === 1 ? "file" : "files"} saved during this session ${revertedFileCount === 1 ? "was" : "were"} reverted on disk. You can safely close this tab.`
+                    : skippedRevertCount > 0
+                      ? `Session cancelled. ${skippedRevertCount} ${skippedRevertCount === 1 ? "file" : "files"} changed or removed outside this session ${skippedRevertCount === 1 ? "was" : "were"} left untouched. You can safely close this tab.`
+                      : "No changes were sent. You can safely close this tab."
+                : isPaused
+                  ? noWrite
+                    ? "Your draft notes and review state were saved locally (--no-write: no files were modified). Resume anytime with `rovancs resume` or by asking your agent to resume."
+                    : "Your draft notes, review state, and any file edits were saved locally. Resume anytime with `rovancs resume` or by asking your agent to resume."
+                  : isSaveOnly
+                    ? "Your edits have been saved to disk without requesting another agent turn."
+                    : isNoWriteFinish
+                      ? "Edits and annotations were sent to the agent without modifying files on disk."
+                      : "Your edits and annotations have been saved and delivered — you can close this tab."}
             </p>
             {autoCloseCountdown !== null && autoCloseCountdown > 0 && (
               <p className="tx-finish-autoclose-note" aria-live="polite">
@@ -118,14 +136,26 @@ export function FinishSummary({
               </span>
             </div>
             <div className="tx-finish-stat">
-              <span className="tx-finish-stat-value">{result.comments.length}</span>
+              <span className="tx-finish-stat-value">
+                {isPaused ? (result.pausedCommentCount ?? 0) : result.comments.length}
+              </span>
               <span className="tx-finish-stat-label">
-                Comment{result.comments.length === 1 ? "" : "s"} sent
+                {isPaused
+                  ? `Draft note${(result.pausedCommentCount ?? 0) === 1 ? "" : "s"} saved`
+                  : `Comment${result.comments.length === 1 ? "" : "s"} sent`}
               </span>
             </div>
             <div className="tx-finish-stat">
-              <span className="tx-finish-stat-value">{result.generalNote?.trim() ? "Yes" : "No"}</span>
-              <span className="tx-finish-stat-label">General note</span>
+              <span className="tx-finish-stat-value">
+                {isPaused
+                  ? result.pausedVerifiedCount ?? 0
+                  : result.generalNote?.trim()
+                    ? "Yes"
+                    : "No"}
+              </span>
+              <span className="tx-finish-stat-label">
+                {isPaused ? "Prior verified" : "General note"}
+              </span>
             </div>
           </div>
 

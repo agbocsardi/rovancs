@@ -174,7 +174,7 @@ export async function startMcpServer(): Promise<void> {
     {
       title: "Open files in Rovancs",
       description:
-        "Open one or more plain-text files in the browser for collaborative editing and text-anchored commenting. Blocks until the user clicks Save & Send to Agent, Save & Done (no follow-up agent edits needed), or Cancel, writes approved edits to disk, and returns a structured Markdown report.",
+        "Open one or more plain-text files in the browser for collaborative editing and text-anchored commenting. Pass `resume: true` to continue a previously paused session in this workspace. Blocks until the user clicks Send, Done (no follow-up agent edits needed), Pause (continue later), or Cancel, writes approved edits to disk, and returns a structured Markdown report.",
       inputSchema: {
         files: z
           .array(z.string())
@@ -184,13 +184,19 @@ export async function startMcpServer(): Promise<void> {
           .string()
           .optional()
           .describe("Optional workspace root directory path."),
+        resume: z
+          .boolean()
+          .optional()
+          .describe(
+            "Resume the last paused rovancs session in this workspace (restoring mode, revision range, prior replies, draft comments, note, and verified checkboxes).",
+          ),
         openBrowser: z
           .boolean()
           .optional()
           .describe("Whether to automatically open the browser (default: true)."),
       },
     },
-    async ({ files, workspace, openBrowser }, extra) => {
+    async ({ files, workspace, resume, openBrowser }, extra) => {
       try {
         const resolvedFiles = resolveInputFiles(workspace, files);
         const workspaceRoot = await inferWorkspaceRoot(workspace, resolvedFiles);
@@ -200,6 +206,7 @@ export async function startMcpServer(): Promise<void> {
             workspaceRoot,
             mode: "edit",
             files: filteredFiles.length > 0 ? filteredFiles : undefined,
+            resume: Boolean(resume),
             openBrowser: openBrowser ?? true,
             onListening: (url) => {
               console.error(`[rovancs] edit session listening at ${url}`);
@@ -236,7 +243,7 @@ export async function startMcpServer(): Promise<void> {
     {
       title: "Review diff in Rovancs",
       description:
-        'Open a diff review session over git commits, working tree changes, or a prior rovancs session snapshot where the user can anchor comments to diff lines and edit the current version. Pass `fromSession` (a session ID printed as "Session:" in a prior report, or "latest") to diff strictly what changed since the prior session even in a dirty tree, and optional `commentReplies` (e.g. `{ "c1": "brief note" }`) to attach agent replies alongside the user\'s prior comments. Blocks until the user finishes or cancels and returns a structured Markdown report.',
+        'Open a diff review session over git commits, working tree changes, or a prior rovancs session snapshot where the user can anchor comments to diff lines and edit the current version. Pass `fromSession` (a session ID printed as "Session:" in a prior report, or "latest") to diff strictly what changed since the prior session even in a dirty tree, optional `commentReplies` (e.g. `{ "c1": "brief note" }`) to attach agent replies alongside the user\'s prior comments, or `resume: true` to pick up a paused session. Blocks until the user finishes, pauses, or cancels and returns a structured Markdown report.',
       inputSchema: {
         workspace: z
           .string()
@@ -264,6 +271,12 @@ export async function startMcpServer(): Promise<void> {
           .describe(
             'Optional map from prior comment reference IDs (e.g. "c1", "c2") to brief agent notes explaining how each comment was addressed.',
           ),
+        resume: z
+          .boolean()
+          .optional()
+          .describe(
+            "Resume the last paused rovancs session in this workspace (restoring mode, revision range, prior replies, draft comments, note, and verified checkboxes).",
+          ),
         files: z
           .array(z.string())
           .optional()
@@ -281,6 +294,7 @@ export async function startMcpServer(): Promise<void> {
         toRev,
         fromSession,
         commentReplies,
+        resume,
         files,
         openBrowser,
       },
@@ -299,6 +313,7 @@ export async function startMcpServer(): Promise<void> {
             toRev,
             fromSession,
             commentReplies,
+            resume: Boolean(resume),
             openBrowser: openBrowser ?? true,
             onListening: (url) => {
               console.error(`[rovancs] review session listening at ${url}`);

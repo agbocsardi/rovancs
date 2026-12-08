@@ -8,7 +8,12 @@ import type {
   PriorSessionContext,
   RevisionRef,
 } from "../../shared/types.js";
-import { buildLineAnchor, formatLineRange, normalizeLineEndings } from "../lib/anchors.js";
+import {
+  buildLineAnchor,
+  formatLineRange,
+  normalizeLineEndings,
+  relocateLineAnchorInText,
+} from "../lib/anchors.js";
 
 export interface DiffJumpRequest {
   filePath: string;
@@ -272,16 +277,30 @@ export function DiffReview({
     for (const c of commentsForActiveDiff) {
       const side: "additions" | "deletions" =
         c.anchor.side ?? (effectiveNewContent != null ? "additions" : "deletions");
-      // Place annotation at the end line of its range so it sits right below the passage
-      const lineNumber = Math.max(1, c.anchor.endLine);
+      let startLine = Math.max(1, c.anchor.startLine);
+      let endLine = Math.max(startLine, c.anchor.endLine);
+
+      // Re-anchor restored review notes by whole-line equality when lines shifted while paused,
+      // and avoid pinning a stale note onto unrelated lines if its quoted lines no longer match.
+      const sideContent =
+        side === "deletions" ? effectiveOldContent : effectiveNewContent;
+      if (sideContent != null && c.anchor.quote) {
+        const relocated = relocateLineAnchorInText(sideContent, c.anchor);
+        if (!relocated) {
+          continue;
+        }
+        startLine = relocated.startLine;
+        endLine = relocated.endLine;
+      }
+
       items.push({
         side,
-        lineNumber,
+        lineNumber: endLine,
         metadata: {
           kind: "comment",
           comment: c,
-          startLine: c.anchor.startLine,
-          endLine: c.anchor.endLine,
+          startLine,
+          endLine,
           side,
         },
       });
@@ -301,7 +320,7 @@ export function DiffReview({
     }
 
     return items;
-  }, [commentsForActiveDiff, effectiveNewContent, pendingRange]);
+  }, [commentsForActiveDiff, effectiveOldContent, effectiveNewContent, pendingRange]);
 
   const handleSubmitDiffComment = useCallback(() => {
     if (!filePath || !pendingRange) return;
@@ -510,6 +529,7 @@ export function DiffReview({
             </div>
             <textarea
               ref={composerRef}
+              data-draft-composer="true"
               className="tx-textarea"
               rows={3}
               placeholder="Add a comment…"

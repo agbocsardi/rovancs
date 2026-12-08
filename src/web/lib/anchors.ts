@@ -1,4 +1,13 @@
 import type { CommentAnchor, CommentItem } from "../../shared/types.js";
+import {
+  computeLineContext,
+  findBestQuoteSpan,
+  reanchorSpanComment,
+  reanchorWorkingLineComment,
+  relocateLineAnchorInText,
+} from "../../shared/lineAnchor.js";
+
+export { relocateLineAnchorInText };
 
 function splitLines(text: string): string[] {
   if (text.length === 0) return [""];
@@ -8,7 +17,7 @@ function splitLines(text: string): string[] {
 /**
  * Compute 1-based line number (and line start offsets) for a 0-based char offset.
  */
-function computeLineStarts(text: string): number[] {
+export function computeLineStarts(text: string): number[] {
   const starts = [0];
   for (let i = 0; i < text.length; i++) {
     const ch = text.charCodeAt(i);
@@ -69,20 +78,6 @@ export function sliceEndSafe(str: string, maxChars: number): string {
   return str.slice(start);
 }
 
-function trimContextBlock(lines: string[], maxChars = 160): string | undefined {
-  const joined = lines.join("\n").trim();
-  if (!joined) return undefined;
-  if (joined.length <= maxChars) return joined;
-  return sliceEndSafe(joined, maxChars);
-}
-
-function trimContextAfter(lines: string[], maxChars = 160): string | undefined {
-  const joined = lines.join("\n").trim();
-  if (!joined) return undefined;
-  if (joined.length <= maxChars) return joined;
-  return sliceStartSafe(joined, maxChars);
-}
-
 export function buildSpanAnchor(
   text: string,
   rawFrom: number,
@@ -104,8 +99,7 @@ export function buildSpanAnchor(
         ? fallbackQuote
         : lines[Math.min(lines.length - 1, Math.max(0, startLine - 1))] ?? "";
 
-  const beforeLines = lines.slice(Math.max(0, startLine - 3), startLine - 1);
-  const afterLines = lines.slice(endLine, Math.min(lines.length, endLine + 2));
+  const { contextBefore, contextAfter } = computeLineContext(lines, startLine, endLine);
 
   return {
     kind: "span",
@@ -114,8 +108,8 @@ export function buildSpanAnchor(
     startLine,
     endLine,
     quote,
-    contextBefore: trimContextBlock(beforeLines),
-    contextAfter: trimContextAfter(afterLines),
+    contextBefore,
+    contextAfter,
   };
 }
 
@@ -135,16 +129,15 @@ export function buildLineAnchor(
   const maxLine = Math.max(minLine, Math.min(Math.max(rawStartLine, rawEndLine), totalLines));
 
   const quote = lines.slice(minLine - 1, maxLine).join("\n");
-  const beforeLines = lines.slice(Math.max(0, minLine - 3), minLine - 1);
-  const afterLines = lines.slice(maxLine, Math.min(totalLines, maxLine + 2));
+  const { contextBefore, contextAfter } = computeLineContext(lines, minLine, maxLine);
 
   return {
     kind: "line",
     startLine: minLine,
     endLine: maxLine,
     quote,
-    contextBefore: trimContextBlock(beforeLines),
-    contextAfter: trimContextAfter(afterLines),
+    contextBefore,
+    contextAfter,
     side: extra?.side,
     fromRev: extra?.fromRev,
     toRev: extra?.toRev,
@@ -156,24 +149,15 @@ export function resolveFinalCommentAnchors(
   getLatestContent: (filePath: string) => string | undefined,
 ): CommentItem[] {
   return comments.map((comment) => {
-    if (comment.anchor.kind !== "span") return comment;
     const content = getLatestContent(comment.filePath);
-    if (content == null || comment.anchor.from == null || comment.anchor.to == null) {
-      return comment;
+    if (content == null) return comment;
+    if (comment.anchor.kind === "line") {
+      return reanchorWorkingLineComment(comment, content);
     }
-    const recomputed = buildSpanAnchor(
-      content,
-      comment.anchor.from,
-      comment.anchor.to,
-      comment.anchor.quote,
-    );
-    return {
-      ...comment,
-      anchor: {
-        ...comment.anchor,
-        ...recomputed,
-      },
-    };
+    if (comment.anchor.kind === "span") {
+      return reanchorSpanComment(comment, content);
+    }
+    return comment;
   });
 }
 
@@ -181,23 +165,10 @@ export function findNearestQuoteSpan(
   text: string,
   quote: string,
   preferredFrom: number,
+  contextBefore?: string,
+  contextAfter?: string,
 ): { from: number; to: number } | null {
-  if (!quote) return null;
-  let bestIndex = -1;
-  let bestDistance = Infinity;
-  let searchFrom = 0;
-  while (searchFrom <= text.length) {
-    const idx = text.indexOf(quote, searchFrom);
-    if (idx === -1) break;
-    const distance = Math.abs(idx - preferredFrom);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      bestIndex = idx;
-    }
-    searchFrom = idx + 1;
-  }
-  if (bestIndex === -1) return null;
-  return { from: bestIndex, to: bestIndex + quote.length };
+  return findBestQuoteSpan(text, quote, preferredFrom, contextBefore, contextAfter);
 }
 
 export function relocateSpanInText(
@@ -206,7 +177,13 @@ export function relocateSpanInText(
 ): { from: number; to: number } {
   const preferredFrom = anchor.from ?? 0;
   if (anchor.quote) {
-    const found = findNearestQuoteSpan(text, anchor.quote, preferredFrom);
+    const found = findBestQuoteSpan(
+      text,
+      anchor.quote,
+      preferredFrom,
+      anchor.contextBefore,
+      anchor.contextAfter,
+    );
     if (found) return found;
   }
   return clampSpan(text, preferredFrom, anchor.to ?? preferredFrom);

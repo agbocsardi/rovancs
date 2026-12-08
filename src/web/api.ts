@@ -1,5 +1,6 @@
 import type {
   DiffFileResponse,
+  DiscardDraftResponse,
   DocumentState,
   FinishPayload,
   FinishResponse,
@@ -18,6 +19,17 @@ function getSessionTokenFromUrl(): string | null {
   }
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly currentDraftId?: string;
+  constructor(status: number, message: string, currentDraftId?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.currentDraftId = currentDraftId;
+  }
+}
+
 async function readJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   const token = getSessionTokenFromUrl();
@@ -27,15 +39,23 @@ async function readJson<T>(input: RequestInfo | URL, init?: RequestInit): Promis
   const response = await fetch(input, { ...init, headers });
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
+    let currentDraftId: string | undefined;
     try {
-      const payload = (await response.json()) as { error?: string; message?: string };
+      const payload = (await response.json()) as {
+        error?: string;
+        message?: string;
+        currentDraftId?: string;
+      };
       if (payload.error || payload.message) {
         message = payload.error ?? payload.message ?? message;
+      }
+      if (typeof payload.currentDraftId === "string" && payload.currentDraftId.length > 0) {
+        currentDraftId = payload.currentDraftId;
       }
     } catch {
       // Ignore non-JSON error body
     }
-    throw new Error(message);
+    throw new ApiError(response.status, message, currentDraftId);
   }
   return (await response.json()) as T;
 }
@@ -83,5 +103,12 @@ export async function finishSession(payload: FinishPayload): Promise<FinishRespo
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+  });
+}
+
+export async function discardPausedDraft(draftId: string): Promise<DiscardDraftResponse> {
+  const qs = `?${new URLSearchParams({ id: draftId }).toString()}`;
+  return readJson<DiscardDraftResponse>(`/api/draft${qs}`, {
+    method: "DELETE",
   });
 }

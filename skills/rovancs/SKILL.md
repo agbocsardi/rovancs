@@ -26,6 +26,7 @@ If `rovancs_open` or `rovancs_review` (or `mcp__rovancs__rovancs_open` / `mcp__r
 - **`rovancs_open`** — open file(s) in Edit & Annotate mode.
   - `files` (`string[]`, optional): file paths to open and focus in the editor.
   - `workspace` (`string`, optional): workspace root directory path.
+  - `resume` (`boolean`, optional): resume the last paused rovancs session in this workspace.
   - `openBrowser` (`boolean`, optional, default `true`): whether to automatically open the browser.
 - **`rovancs_review`** — open a git diff range or post-session snapshot diff (and optional file filter) in Review Changes mode.
   - `workspace` (`string`, optional): workspace root directory path.
@@ -33,6 +34,7 @@ If `rovancs_open` or `rovancs_review` (or `mcp__rovancs__rovancs_open` / `mcp__r
   - `toRev` (`string`, optional, default `working`): target revision.
   - `fromSession` (`string`, optional): prior rovancs session snapshot ID (from `Session:` in a prior report) or `"latest"` to diff strictly what changed since that session ended.
   - `commentReplies` (`Record<string, string>`, optional): map from prior comment IDs (e.g. `{ "c1": "Tightened claim and kept citation" }`) to brief notes explaining how each prior comment was addressed.
+  - `resume` (`boolean`, optional): resume the last paused rovancs session in this workspace (restoring mode, revision range, prior session replies, draft comments, note, and verified checkboxes).
   - `files` (`string[]`, optional): file paths to focus in the review.
   - `openBrowser` (`boolean`, optional, default `true`): whether to automatically open the browser.
 
@@ -76,9 +78,10 @@ Common CLI flags:
 
 When the user completes a session, `rovancs` returns a structured Markdown report containing the action taken, any direct file edits, anchored comments, and an optional general note.
 
-### Action: `Finished` vs `Saved (No Agent Action Needed)` vs `Cancelled`
+### Action: `Finished` vs `Saved (No Agent Action Needed)` vs `Paused` vs `Cancelled`
 
 - **`Cancelled`:** The user aborted the session. **No unsaved drafts were written.** Make no unrequested changes; ask the user how they would like to proceed if unclear.
+- **`Paused` (`action: "pause"`):** The user paused this session to continue later. Any manual file edits made so far were written to disk, and their in-progress comments, general note, and review state were saved locally. **Do not make follow-up edits.** Acknowledge briefly and wait until the user asks to resume (then call `rovancs_review` or `rovancs_open` with `resume: true`, or run `rovancs resume`).
 - **`Saved (No Agent Action Needed)` (`action: "save_only"`):** The user touched up and saved their own edits directly to disk and closed the session without requesting another agent turn. **Do not make follow-up edits or rewrite their changes**—acknowledge briefly and stop.
 - **`Finished` (`action: "finish"`):** Proceed through the sections below in order.
 

@@ -56,7 +56,7 @@ Keep the prose terse and verify that Table 1 matches the N = 48 sample across Se
   Good cut—tightens the opening claim, but keep 'character-span anchor' in the new wording.
 ````
 
-You can also press **`⌘S`** (**Save**) to write drafts to disk mid-session while keeping the tab open, **Done** when you only wanted to touch up the prose yourself without triggering another agent turn, or **Cancel** to revert any mid-session saves and abort. Click **`Aa`** in the top bar for theme/typeface settings or press **`?`** anytime for the keyboard shortcut overlay.
+You can also press **`⌘S`** (**Save**) to write drafts to disk mid-session while keeping the tab open, **Pause** to save your edits, in-progress notes, and review state locally and pick up later (`rovancs resume` or `resume: true`), **Done** when you only wanted to touch up the prose yourself without triggering another agent turn, or **Cancel** to revert any mid-session saves and abort. Click **`Aa`** in the top bar for theme/typeface settings or press **`?`** anytime for the keyboard shortcut overlay.
 
 ### Single-Turn Follow-Up Reviews (`fromSession` & `commentReplies`)
 

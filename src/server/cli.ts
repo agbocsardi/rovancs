@@ -32,6 +32,7 @@ interface ParsedCli {
   command:
     | "edit"
     | "review"
+    | "resume"
     | "mcp"
     | "install-skill"
     | "setup"
@@ -43,6 +44,7 @@ interface ParsedCli {
   toRev?: string;
   fromSession?: string;
   replies?: string;
+  resume: boolean;
   port?: number;
   dest?: string;
   project: boolean;
@@ -61,6 +63,7 @@ Usage:
   rovancs [files...]                Open files in edit mode
   rovancs edit [files...]           Open files in edit mode
   rovancs review [files...]         Open diff review mode
+  rovancs resume                    Resume the last paused session in this workspace
   rovancs archive <subcommand>      Inspect, digest, or export archived sessions
   rovancs theme <subcommand>        Inspect, initialize, or reset custom theme CSS
   rovancs setup [options]           Install skill + configure MCP for detected agents
@@ -76,6 +79,7 @@ Options:
                       Base review diff on a prior rovancs session snapshot
   --replies <json|@path>
                       JSON object mapping prior comment IDs (e.g. c1) to replies
+  --resume            Resume the last paused session for this workspace
   --port <n>          Port to listen on (default: ephemeral)
   --no-open           Do not automatically open the browser
   --no-write          Do not write edits to disk on finish
@@ -179,6 +183,7 @@ function parseArgs(argv: string[]): ParsedCli {
   let pi = false;
   let claude = false;
   let cursor = false;
+  let resume = false;
   let openBrowser = true;
   let json = false;
   let noWrite = false;
@@ -198,6 +203,7 @@ function parseArgs(argv: string[]): ParsedCli {
       return {
         command: "help",
         files: [],
+        resume: false,
         project: false,
         pi: false,
         claude: false,
@@ -212,6 +218,7 @@ function parseArgs(argv: string[]): ParsedCli {
       return {
         command: "version",
         files: [],
+        resume: false,
         project: false,
         pi: false,
         claude: false,
@@ -344,6 +351,10 @@ function parseArgs(argv: string[]): ParsedCli {
       continue;
     }
 
+    if (arg === "--resume") {
+      resume = true;
+      continue;
+    }
     if (arg === "--no-open") {
       openBrowser = false;
       continue;
@@ -370,11 +381,15 @@ function parseArgs(argv: string[]): ParsedCli {
       files.length === 0 &&
       (arg === "edit" ||
         arg === "review" ||
+        arg === "resume" ||
         arg === "mcp" ||
         arg === "install-skill" ||
         arg === "setup")
     ) {
       command = arg;
+      if (arg === "resume") {
+        resume = true;
+      }
       commandSet = true;
       continue;
     }
@@ -391,6 +406,7 @@ function parseArgs(argv: string[]): ParsedCli {
     toRev,
     fromSession,
     replies,
+    resume,
     port,
     dest,
     project,
@@ -975,7 +991,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const mode: SessionMode = parsed.command;
+  const mode: SessionMode = parsed.command === "review" ? "review" : "edit";
   const baseCwd = parsed.cwd ? path.resolve(parsed.cwd) : process.cwd();
   const resolvedFiles = parsed.files.map((f) => path.resolve(baseCwd, f));
   const workspaceRoot = await resolveWorkspaceRoot(parsed.cwd, resolvedFiles);
@@ -992,6 +1008,7 @@ async function main(): Promise<void> {
     toRev: parsed.toRev,
     fromSession: parsed.fromSession,
     commentReplies,
+    resume: parsed.resume,
     port: parsed.port,
     openBrowser: parsed.openBrowser,
     noWrite: parsed.noWrite,

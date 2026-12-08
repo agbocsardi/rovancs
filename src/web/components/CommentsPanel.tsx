@@ -19,6 +19,8 @@ function formatShortRevBadge(revId: string): string {
 export interface CommentsPanelProps {
   comments: CommentItem[];
   priorSession?: PriorSessionContext;
+  verifiedPriorIds: ReadonlySet<string>;
+  onToggleVerifiedPrior: (id: string) => void;
   selectedFile: string | null;
   activeCommentId: string | null;
   editedFileCount: number;
@@ -28,6 +30,7 @@ export interface CommentsPanelProps {
   onJumpToPriorComment?: (item: PriorCommentItem) => void;
   onUpdateComment: (commentId: string, nextBody: string) => void;
   onDeleteComment: (commentId: string) => void;
+  onDirtyInlineEditChange?: (dirty: boolean) => void;
   collapsed: boolean;
   onCollapse: () => void;
   width: number;
@@ -37,6 +40,8 @@ export interface CommentsPanelProps {
 export function CommentsPanel({
   comments,
   priorSession,
+  verifiedPriorIds,
+  onToggleVerifiedPrior,
   selectedFile,
   activeCommentId,
   editedFileCount,
@@ -46,6 +51,7 @@ export function CommentsPanel({
   onJumpToPriorComment,
   onUpdateComment,
   onDeleteComment,
+  onDirtyInlineEditChange,
   collapsed,
   onCollapse,
   width,
@@ -61,21 +67,38 @@ export function CommentsPanel({
       ? "open"
       : "notes",
   );
-  const [verifiedIds, setVerifiedIds] = useState<Set<string>>(() => new Set());
   const [filterScope, setFilterScope] = useState<"all" | "current">("all");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
+
+  useEffect(() => {
+    if (editingId === null) {
+      onDirtyInlineEditChange?.(false);
+      return;
+    }
+    const target = comments.find((c) => c.id === editingId);
+    const trimmed = editingDraft.trim();
+    const isDirty = Boolean(
+      target && trimmed.length > 0 && trimmed !== target.body.trim(),
+    );
+    onDirtyInlineEditChange?.(isDirty);
+  }, [editingId, editingDraft, comments, onDirtyInlineEditChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyInlineEditChange?.(false);
+    };
+  }, [onDirtyInlineEditChange]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const prevCommentCountRef = useRef(comments.length);
   const prevActiveCommentIdRef = useRef(activeCommentId);
   const prevPriorSessionIdRef = useRef(priorSession?.sessionId);
 
-  // Sync tab & reset local verification checkboxes if a different priorSession loads
+  // Sync tab if a different priorSession loads
   useEffect(() => {
     if (priorSession?.sessionId !== prevPriorSessionIdRef.current) {
       prevPriorSessionIdRef.current = priorSession?.sessionId;
-      setVerifiedIds(new Set());
       if (priorSession && priorSession.comments.length > 0 && comments.length === 0) {
         setActiveTab("open");
       } else if (!hasPrior) {
@@ -110,17 +133,8 @@ export function CommentsPanel({
     }
   }, [effectiveTab]);
 
-  const toggleVerified = (id: string) => {
-    setVerifiedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
-  };
+  const toggleVerified = onToggleVerifiedPrior;
+  const verifiedIds = verifiedPriorIds;
 
   const openPriorComments = useMemo(
     () => priorComments.filter((item) => !verifiedIds.has(item.id)),
@@ -313,6 +327,7 @@ export function CommentsPanel({
 
       <div
         ref={scrollRef}
+        tabIndex={-1}
         className="tx-comments-scroll"
         role={hasPrior ? "tabpanel" : undefined}
       >
@@ -354,7 +369,25 @@ export function CommentsPanel({
                         className="tx-prior-checkbox"
                         checked={isVerified}
                         onClick={(e) => e.stopPropagation()}
-                        onChange={() => toggleVerified(item.id)}
+                        onChange={(e) => {
+                          const checkboxes = scrollRef.current
+                            ? Array.from(
+                                scrollRef.current.querySelectorAll<HTMLInputElement>(
+                                  ".tx-prior-checkbox",
+                                ),
+                              )
+                            : [];
+                          const idx = checkboxes.indexOf(e.currentTarget);
+                          const nextTarget = checkboxes[idx + 1] ?? checkboxes[idx - 1] ?? null;
+                          toggleVerified(item.id);
+                          window.requestAnimationFrame(() => {
+                            if (nextTarget && nextTarget.isConnected) {
+                              nextTarget.focus();
+                            } else {
+                              scrollRef.current?.focus();
+                            }
+                          });
+                        }}
                         aria-label={
                           isVerified
                             ? `Mark ${item.refId} as unverified`

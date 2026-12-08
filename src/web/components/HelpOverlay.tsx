@@ -112,6 +112,10 @@ export function HelpOverlay({ onClose }: HelpOverlayProps) {
                 <dd>Write edits to disk and keep editing</dd>
               </div>
               <div className="tx-help-row">
+                <dt>Pause</dt>
+                <dd>Save edits &amp; draft notes locally to resume later</dd>
+              </div>
+              <div className="tx-help-row">
                 <dt>Done</dt>
                 <dd>Save edits and end without an agent turn</dd>
               </div>

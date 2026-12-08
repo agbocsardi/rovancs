@@ -3,6 +3,8 @@ import type {
   DiffFileResponse,
   DocumentState,
   FinishPayload,
+  PausedSessionDraft,
+  PauseStatePayload,
   PriorCommentItem,
   PriorSessionContext,
   RevisionDiffSummary,
@@ -35,6 +37,9 @@ import type {
  *   body: FinishPayload
  *   -> { ok: true; result: SessionResult }
  *
+ * DELETE /api/draft
+ *   -> { ok: true; removed: boolean }
+ *
  * GET  /api/health
  *   -> { ok: true }
  */
@@ -48,11 +53,18 @@ export interface FinishResponse {
   result: SessionResult;
 }
 
+export interface DiscardDraftResponse {
+  ok: true;
+  removed: boolean;
+}
+
 export type {
   CommentItem,
   DiffFileResponse,
   DocumentState,
   FinishPayload,
+  PausedSessionDraft,
+  PauseStatePayload,
   PriorCommentItem,
   PriorSessionContext,
   RevisionDiffSummary,
