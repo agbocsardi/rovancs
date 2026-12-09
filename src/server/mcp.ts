@@ -9,7 +9,7 @@ import type {
   ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import type { SessionResult } from "../shared/types.js";
+import type { CommentRepliesMap, SessionResult } from "../shared/types.js";
 import { detectGitTopLevel } from "./history.js";
 import { CommentRepliesSchema } from "./replySites.js";
 import { startSessionServer, type SessionOptions } from "./server.js";
@@ -166,7 +166,7 @@ export async function startMcpServer(): Promise<void> {
     },
     {
       instructions:
-        "Open plain-text files or git diffs in a local browser workspace for human editing and text-anchored comments.",
+        "Local browser UI for collaborative text editing, anchored comments, and diff review.",
     },
   );
 
@@ -175,26 +175,12 @@ export async function startMcpServer(): Promise<void> {
     {
       title: "Open files in Rovancs",
       description:
-        "Open one or more plain-text files in the browser for collaborative editing and text-anchored commenting. Pass `resume: true` to continue a previously paused session in this workspace. Blocks until the user clicks Send, Done (no follow-up agent edits needed), Pause (continue later), or Cancel, writes approved edits to disk, and returns a structured Markdown report.",
+        "Open files in browser for direct user edits & anchored comments. Blocks until Send/Done/Pause/Cancel; writes approved edits and returns report.",
       inputSchema: {
-        files: z
-          .array(z.string())
-          .optional()
-          .describe("Optional file paths to open and focus in the editor."),
-        workspace: z
-          .string()
-          .optional()
-          .describe("Optional workspace root directory path."),
-        resume: z
-          .boolean()
-          .optional()
-          .describe(
-            "Resume the last paused rovancs session in this workspace (restoring mode, revision range, prior replies, draft comments, note, and verified checkboxes).",
-          ),
-        openBrowser: z
-          .boolean()
-          .optional()
-          .describe("Whether to automatically open the browser (default: true)."),
+        files: z.array(z.string()).optional().describe("File paths to open."),
+        workspace: z.string().optional().describe("Workspace root dir."),
+        resume: z.boolean().optional().describe("Resume last paused session."),
+        openBrowser: z.boolean().optional().describe("Auto-open browser (default true)."),
       },
     },
     async ({ files, workspace, resume, openBrowser }, extra) => {
@@ -244,45 +230,27 @@ export async function startMcpServer(): Promise<void> {
     {
       title: "Review diff in Rovancs",
       description:
-        'Open a diff review session over git commits, working tree changes, or a prior rovancs session snapshot where the user can anchor comments to diff lines and edit the current version. Pass `fromSession` (a session ID printed as "Session:" in a prior report, or "latest") to diff strictly what changed since the prior session even in a dirty tree, optional `commentReplies` (e.g. `{ "c1": "brief note" }`) to attach agent replies alongside the user\'s prior comments, or `resume: true` to pick up a paused session. Blocks until the user finishes, pauses, or cancels and returns a structured Markdown report.',
+        "Review git/snapshot diffs in browser with anchored comments & edits. Use fromSession for single-turn diffs. Blocks until Send/Done/Pause/Cancel.",
       inputSchema: {
-        workspace: z
-          .string()
-          .optional()
-          .describe("Optional workspace root directory path."),
+        workspace: z.string().optional().describe("Workspace root dir."),
         fromRev: z
           .string()
           .optional()
-          .describe(
-            "Starting revision (commit hash, HEAD, HEAD~1, staged, EMPTY, or snapshot:<id>).",
-          ),
-        toRev: z
-          .string()
-          .optional()
-          .describe("Target revision (default: working)."),
+          .describe("Base rev (commit, HEAD, staged, EMPTY, snapshot:<id>)."),
+        toRev: z.string().optional().describe("Target rev (default working)."),
         fromSession: z
           .string()
           .optional()
-          .describe(
-            'Prior rovancs session snapshot ID (from "Session:" in a prior report) or "latest" to diff only changes since that session ended.',
-          ),
-        commentReplies: CommentRepliesSchema.optional().describe(
-          'Optional map from prior comment IDs (e.g. "c1", "c2") to either a brief reply string or an object `{ reply, match?, locations? }` when a comment caused edits in multiple places so the user can cycle through every occurrence. Use `match: { removed, added?, regex?, caseSensitive?, files? }` for global word/punctuation sweeps (e.g. `{ reply: "Removed em dashes", match: { removed: "—" } }`) and `locations: [{ file, line, endLine?, quote?, side? }]` for semantic multi-spot edits.',
-        ),
-        resume: z
-          .boolean()
+          .describe('Prior "Session:" ID or "latest" for single-turn diff.'),
+        commentReplies: z
+          .record(z.string(), z.unknown())
           .optional()
           .describe(
-            "Resume the last paused rovancs session in this workspace (restoring mode, revision range, prior replies, draft comments, note, and verified checkboxes).",
+            'Map "c1"→"note", or {reply, match?:{removed?,added?,regex?,caseSensitive?,files?}, locations?:[{file,line,endLine?,quote?,side?}]} for multi-site stepping.',
           ),
-        files: z
-          .array(z.string())
-          .optional()
-          .describe("Optional file paths to focus in the review."),
-        openBrowser: z
-          .boolean()
-          .optional()
-          .describe("Whether to automatically open the browser (default: true)."),
+        resume: z.boolean().optional().describe("Resume last paused session."),
+        files: z.array(z.string()).optional().describe("File paths to focus."),
+        openBrowser: z.boolean().optional().describe("Auto-open browser (default true)."),
       },
     },
     async (
@@ -299,6 +267,17 @@ export async function startMcpServer(): Promise<void> {
       extra,
     ) => {
       try {
+        let parsedReplies: CommentRepliesMap | undefined;
+        if (commentReplies !== undefined) {
+          const checked = CommentRepliesSchema.safeParse(commentReplies);
+          if (!checked.success) {
+            const detail = checked.error.issues
+              .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
+              .join("; ");
+            throw new Error(`Invalid commentReplies: ${detail}`);
+          }
+          parsedReplies = checked.data;
+        }
         const resolvedFiles = resolveInputFiles(workspace, files);
         const workspaceRoot = await inferWorkspaceRoot(workspace, resolvedFiles);
         const filteredFiles = await filterTargetFiles(workspaceRoot, resolvedFiles);
@@ -310,7 +289,7 @@ export async function startMcpServer(): Promise<void> {
             fromRev,
             toRev,
             fromSession,
-            commentReplies,
+            commentReplies: parsedReplies,
             resume: Boolean(resume),
             openBrowser: openBrowser ?? true,
             onListening: (url) => {
