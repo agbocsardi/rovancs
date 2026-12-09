@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useWorkerPool } from "@pierre/diffs/react";
 import type {
   CommentAnchor,
   CommentItem,
@@ -7,6 +8,7 @@ import type {
   FinishFileEdit,
   PausedSessionDraft,
   PriorCommentItem,
+  PriorCommentSite,
   SessionFinishAction,
   SessionInitPayload,
   SessionMode,
@@ -31,6 +33,7 @@ import {
   relocateSpanInText,
   resolveFinalCommentAnchors,
 } from "./lib/anchors.js";
+import { buildCachedFileContents, getOrParseFileDiff } from "./lib/diffCache.js";
 import { FileTreePanel } from "./components/FileTreePanel.js";
 import { DocumentEditor, type EditorJumpRequest } from "./components/DocumentEditor.js";
 import { DiffReview, type DiffJumpRequest } from "./components/DiffReview.js";
@@ -196,6 +199,10 @@ export function App() {
   const [diffData, setDiffData] = useState<DiffFileResponse | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const workerPool = useWorkerPool();
+  const diffCacheRef = useRef<Map<string, DiffFileResponse>>(new Map());
+  const diffInFlightRef = useRef<Map<string, Promise<DiffFileResponse>>>(new Map());
+  const warmedDiffKeysRef = useRef<Set<string>>(new Set());
 
   // Comments, prior verification & general note
   const [comments, setComments] = useState<CommentItem[]>([]);
@@ -882,27 +889,102 @@ export function App() {
   // Fetch file diff in Review mode (refreshes after mid-session save when comparing working tree)
   const workingSaveSeq = fromRev === "working" || toRev === "working" ? saveSeq : 0;
 
+  const makeDiffCacheKey = useCallback(
+    (filePath: string, from: string, to: string, seq: number): string =>
+      `${from}\0${to}\0${seq}\0${filePath}`,
+    [],
+  );
+
+  const fetchFileDiffCached = useCallback(
+    (filePath: string, from: string, to: string, seq: number): Promise<DiffFileResponse> => {
+      const key = makeDiffCacheKey(filePath, from, to, seq);
+      const cached = diffCacheRef.current.get(key);
+      if (cached) {
+        diffCacheRef.current.delete(key);
+        diffCacheRef.current.set(key, cached);
+        return Promise.resolve(cached);
+      }
+      const existing = diffInFlightRef.current.get(key);
+      if (existing) return existing;
+
+      const promise = fetchFileDiff(filePath, from, to)
+        .then((res) => {
+          diffCacheRef.current.set(key, res);
+          if (diffCacheRef.current.size > 80) {
+            const oldestKey = diffCacheRef.current.keys().next().value;
+            if (oldestKey !== undefined) diffCacheRef.current.delete(oldestKey);
+          }
+          if (!res.isBinary) {
+            if (to === "working" && res.newContent != null) {
+              reviewWorkingContentsRef.current.set(res.path, normalizeLineEndings(res.newContent));
+            } else if (from === "working" && res.oldContent != null) {
+              reviewWorkingContentsRef.current.set(res.path, normalizeLineEndings(res.oldContent));
+            }
+          }
+          return res;
+        })
+        .finally(() => {
+          diffInFlightRef.current.delete(key);
+        });
+
+      diffInFlightRef.current.set(key, promise);
+      return promise;
+    },
+    [makeDiffCacheKey],
+  );
+
+  const warmDiffHighlight = useCallback(
+    (cacheKey: string, res: DiffFileResponse) => {
+      if (warmedDiffKeysRef.current.has(cacheKey)) return;
+      warmedDiffKeysRef.current.add(cacheKey);
+      if (warmedDiffKeysRef.current.size > 160) {
+        warmedDiffKeysRef.current.clear();
+        warmedDiffKeysRef.current.add(cacheKey);
+      }
+      if (res.isBinary) return;
+      const oldText = res.oldContent !== null ? normalizeLineEndings(res.oldContent) : null;
+      const newText = res.newContent !== null ? normalizeLineEndings(res.newContent) : null;
+      if (oldText === null && newText === null) return;
+      if (oldText !== null && newText !== null && oldText === newText) return;
+
+      const oldFile =
+        oldText !== null ? buildCachedFileContents(res.oldPath ?? res.path, oldText) : null;
+      const newFile =
+        newText !== null ? buildCachedFileContents(res.path, newText) : null;
+      const parsed = getOrParseFileDiff(oldFile, newFile);
+      if (parsed && parsed.cacheKey && workerPool) {
+        void workerPool.primeDiffHighlightCache(parsed).catch(() => {});
+      }
+    },
+    [workerPool],
+  );
+
   useEffect(() => {
     if (mode !== "review" || !effectiveReviewFile) {
       setDiffData(null);
       setDiffLoading(false);
       return;
     }
+
+    const cacheKey = makeDiffCacheKey(effectiveReviewFile, fromRev, toRev, workingSaveSeq);
+    const cached = diffCacheRef.current.get(cacheKey);
+    if (cached) {
+      diffCacheRef.current.delete(cacheKey);
+      diffCacheRef.current.set(cacheKey, cached);
+      setDiffData(cached);
+      setDiffError(null);
+      setDiffLoading(false);
+      return;
+    }
+
     let cancelled = false;
     setDiffLoading(true);
     setDiffError(null);
 
-    fetchFileDiff(effectiveReviewFile, fromRev, toRev)
+    fetchFileDiffCached(effectiveReviewFile, fromRev, toRev, workingSaveSeq)
       .then((res) => {
         if (cancelled) return;
         setDiffData(res);
-        if (!res.isBinary) {
-          if (toRev === "working" && res.newContent != null) {
-            reviewWorkingContentsRef.current.set(res.path, normalizeLineEndings(res.newContent));
-          } else if (fromRev === "working" && res.oldContent != null) {
-            reviewWorkingContentsRef.current.set(res.path, normalizeLineEndings(res.oldContent));
-          }
-        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -916,7 +998,107 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [mode, effectiveReviewFile, fromRev, toRev, workingSaveSeq]);
+  }, [
+    mode,
+    effectiveReviewFile,
+    fromRev,
+    toRev,
+    workingSaveSeq,
+    makeDiffCacheKey,
+    fetchFileDiffCached,
+  ]);
+
+  // Background prefetch + syntax-highlight pre-warming for stepping across prior sites & changed files
+  const activeReviewFileRef = useRef<string | null>(effectiveReviewFile);
+  activeReviewFileRef.current = effectiveReviewFile;
+
+  useEffect(() => {
+    if (mode !== "review" || diffLoading) return;
+
+    const MAX_PREFETCH_FILES = 24;
+    const queue: string[] = [];
+    const seen = new Set<string>();
+    if (activeReviewFileRef.current) {
+      seen.add(activeReviewFileRef.current);
+    }
+
+    const enqueue = (p: string | undefined) => {
+      if (!p || seen.has(p) || queue.length >= MAX_PREFETCH_FILES) return;
+      const key = makeDiffCacheKey(p, fromRev, toRev, workingSaveSeq);
+      if (warmedDiffKeysRef.current.has(key)) {
+        seen.add(p);
+        return;
+      }
+      seen.add(p);
+      queue.push(p);
+    };
+
+    // Prioritize files referenced by multi-site prior comments so ‹ › stepping is instant
+    if (session?.priorSession) {
+      for (const c of session.priorSession.comments) {
+        enqueue(c.filePath);
+        if (c.appliedSites) {
+          for (const site of c.appliedSites) {
+            enqueue(site.filePath);
+          }
+        }
+      }
+    }
+    for (const entry of effectiveReviewEntries) {
+      enqueue(entry.path);
+    }
+
+    if (queue.length === 0) return;
+
+    let cancelled = false;
+    let cursor = 0;
+    const CONCURRENCY = 3;
+
+    const runWorker = async () => {
+      while (!cancelled) {
+        const idx = cursor++;
+        if (idx >= queue.length) return;
+        const pathToPrefetch = queue[idx]!;
+        const cacheKey = makeDiffCacheKey(pathToPrefetch, fromRev, toRev, workingSaveSeq);
+        try {
+          const res = await fetchFileDiffCached(
+            pathToPrefetch,
+            fromRev,
+            toRev,
+            workingSaveSeq,
+          );
+          if (!cancelled) {
+            warmDiffHighlight(cacheKey, res);
+          }
+        } catch {
+          // Best-effort prefetch; errors surface only when explicitly selected
+        }
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      for (let i = 0; i < Math.min(CONCURRENCY, queue.length); i++) {
+        void runWorker();
+      }
+    }, 30);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    mode,
+    diffLoading,
+    effectiveReviewEntries,
+    session?.priorSession,
+    fromRev,
+    toRev,
+    workingSaveSeq,
+    makeDiffCacheKey,
+    fetchFileDiffCached,
+    warmDiffHighlight,
+  ]);
 
   const unsavedDiskFiles = useMemo(() => {
     const set = new Set<string>();
@@ -1135,8 +1317,14 @@ export function App() {
   );
 
   const handleJumpToPriorComment = useCallback(
-    (item: PriorCommentItem) => {
-      setSelectedFile(item.filePath);
+    (item: PriorCommentItem, site?: PriorCommentSite) => {
+      const targetFile = site?.filePath ?? item.filePath;
+      const startLine = site?.startLine ?? item.anchor.startLine;
+      const endLine = site?.endLine ?? item.anchor.endLine;
+      const quote = site ? site.quote : item.anchor.quote;
+      const side = site ? site.side : item.anchor.side;
+
+      setSelectedFile(targetFile);
       if (isOverlayMode) {
         setRightCollapsed(true);
       }
@@ -1144,29 +1332,30 @@ export function App() {
         pendingJumpRef.current = null;
         setJumpRequest((prev) => ({
           kind: "line",
-          filePath: item.filePath,
-          startLine: item.anchor.startLine,
-          endLine: item.anchor.endLine,
-          quote: item.anchor.quote,
+          filePath: targetFile,
+          startLine,
+          endLine,
+          quote,
           nonce: (prev?.nonce ?? 0) + 1,
         }));
       } else {
         setDiffJumpRequest((prev) => ({
-          filePath: item.filePath,
-          startLine: item.anchor.startLine,
-          endLine: item.anchor.endLine,
-          quote: item.anchor.quote,
+          filePath: targetFile,
+          startLine,
+          endLine,
+          quote,
+          side,
           nonce: (prev?.nonce ?? 0) + 1,
         }));
         if (reviewFilesLoading) {
           pendingJumpRef.current = {
-            filePath: item.filePath,
+            filePath: targetFile,
             fromRev,
             toRev,
           };
         } else {
           pendingJumpRef.current = null;
-          if (!effectiveReviewEntriesRef.current.some((f) => f.path === item.filePath)) {
+          if (!effectiveReviewEntriesRef.current.some((f) => f.path === targetFile)) {
             setReviewShowAllFiles(true);
           }
         }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { MultiFileDiff } from "@pierre/diffs/react";
+import { FileDiff } from "@pierre/diffs/react";
 import type { DiffLineAnnotation, FileContents, SelectedLineRange } from "@pierre/diffs/react";
 import type {
   CommentAnchor,
@@ -14,12 +14,18 @@ import {
   normalizeLineEndings,
   relocateLineAnchorInText,
 } from "../lib/anchors.js";
+import {
+  buildCachedFileContents,
+  DIFF_THEMES,
+  getOrParseFileDiff,
+} from "../lib/diffCache.js";
 
 export interface DiffJumpRequest {
   filePath: string;
   startLine: number;
   endLine: number;
   quote?: string;
+  side?: "additions" | "deletions";
   nonce: number;
 }
 
@@ -108,6 +114,7 @@ export function DiffReview({
   const rangeBtnRef = useRef<HTMLButtonElement | null>(null);
   const diffScrollRef = useRef<HTMLDivElement | null>(null);
   const lastHandledDiffJumpNonceRef = useRef<number>(0);
+  const lastScrolledFileRef = useRef<string | null>(null);
   const [selectedLines, setSelectedLines] = useState<SelectedLineRange | null>(null);
   const [pendingRange, setPendingRange] = useState<{
     startLine: number;
@@ -181,12 +188,13 @@ export function DiffReview({
     setComposerBody("");
   }, [filePath, fromRev, toRev]);
 
-  // On reverse ranges (working -> rev) a rename's working-tree path is `oldPath`.
-  // Ignore a stale diff from the previously selected file while the new one loads.
+  // Keep file metadata aligned with the currently loaded diffData while a cold fetch is in flight
+  // so we never re-parse the previous file's contents under the next file's name.
+  const renderedPath = diffData?.path ?? filePath;
   const workingPath =
-    fromRev === "working" && diffData?.path === filePath
-      ? (diffData.oldPath ?? filePath)
-      : filePath;
+    fromRev === "working" && diffData
+      ? (diffData.oldPath ?? diffData.path)
+      : renderedPath;
   const draftContent = workingPath ? getDirtyDraft(workingPath) : undefined;
 
   const normalizedDiffOld = useMemo(
@@ -218,20 +226,26 @@ export function DiffReview({
   }, [diffData, toRev, draftContent, normalizedDiffNew]);
 
   const oldFile = useMemo<FileContents | null>(() => {
-    if (!filePath || effectiveOldContent === null) return null;
-    return {
-      name: diffData?.oldPath ?? filePath,
-      contents: effectiveOldContent,
-    };
-  }, [filePath, diffData?.oldPath, effectiveOldContent]);
+    if (!renderedPath || effectiveOldContent === null) return null;
+    return buildCachedFileContents(diffData?.oldPath ?? renderedPath, effectiveOldContent);
+  }, [renderedPath, diffData?.oldPath, effectiveOldContent]);
 
   const newFile = useMemo<FileContents | null>(() => {
-    if (!filePath || effectiveNewContent === null) return null;
-    return {
-      name: filePath,
-      contents: effectiveNewContent,
-    };
-  }, [filePath, effectiveNewContent]);
+    if (!renderedPath || effectiveNewContent === null) return null;
+    return buildCachedFileContents(renderedPath, effectiveNewContent);
+  }, [renderedPath, effectiveNewContent]);
+
+  const isIdentical =
+    diffData != null &&
+    !diffData.isBinary &&
+    (effectiveOldContent ?? "") === (effectiveNewContent ?? "") &&
+    effectiveOldContent !== null &&
+    effectiveNewContent !== null;
+
+  const parsedFileDiff = useMemo(() => {
+    if (isIdentical) return null;
+    return getOrParseFileDiff(oldFile, newFile);
+  }, [isIdentical, oldFile, newFile]);
 
   const hasUnsavedDraft =
     diffData != null &&
@@ -385,13 +399,42 @@ export function DiffReview({
   // Scroll the rendered diff to the target line/quote when jumping from a prior comment
   useEffect(() => {
     if (!jumpRequest || jumpRequest.nonce === lastHandledDiffJumpNonceRef.current) return;
-    if (!filePath || jumpRequest.filePath !== filePath || diffLoading || !diffData) return;
+    if (
+      !filePath ||
+      jumpRequest.filePath !== filePath ||
+      diffLoading ||
+      !diffData ||
+      diffData.path !== filePath
+    ) {
+      return;
+    }
 
     lastHandledDiffJumpNonceRef.current = jumpRequest.nonce;
     const targetLine = Math.max(1, jumpRequest.startLine);
     const quoteSnippet = jumpRequest.quote?.trim().split(/\r?\n/)[0]?.trim() || "";
+    const preferredSide = jumpRequest.side;
 
-    const rafId = window.requestAnimationFrame(() => {
+    const getSidePenalty = (el: Element): number => {
+      if (!preferredSide) return 0;
+      const lineType = (el.getAttribute("data-line-type") ?? "").toLowerCase();
+      if (!lineType) return 0;
+      if (preferredSide === "additions") {
+        if (lineType.includes("addition")) return 0;
+        if (lineType.includes("deletion")) return 500;
+        return 100;
+      }
+      if (lineType.includes("deletion")) return 0;
+      if (lineType.includes("addition")) return 500;
+      return 100;
+    };
+
+    let rafId = 0;
+    let cancelled = false;
+    let attempts = 0;
+    const MAX_ATTEMPTS = 24;
+
+    const tryScroll = () => {
+      if (cancelled) return;
       const container = diffScrollRef.current;
       if (!container) return;
 
@@ -402,22 +445,25 @@ export function DiffReview({
         roots.unshift(host.shadowRoot);
       }
 
+      let foundAnyLines = false;
       let targetEl: Element | null = null;
       for (const root of roots) {
         const lineNodes = Array.from(root.querySelectorAll("[data-line]"));
         if (lineNodes.length === 0) continue;
+        foundAnyLines = true;
 
         // Prefer a rendered diff line whose text contains the quoted snippet (closest to targetLine)
         if (quoteSnippet.length >= 4) {
           let bestQuoteEl: Element | null = null;
-          let bestQuoteDist = Number.POSITIVE_INFINITY;
+          let bestQuoteScore = Number.POSITIVE_INFINITY;
           for (const el of lineNodes) {
             const text = el.textContent ?? "";
             if (!text.includes(quoteSnippet)) continue;
             const n = Number(el.getAttribute("data-line"));
             const dist = Number.isFinite(n) ? Math.abs(n - targetLine) : 0;
-            if (dist < bestQuoteDist) {
-              bestQuoteDist = dist;
+            const score = dist + getSidePenalty(el);
+            if (score < bestQuoteScore) {
+              bestQuoteScore = score;
               bestQuoteEl = el;
             }
           }
@@ -429,13 +475,13 @@ export function DiffReview({
 
         // Fall back to the rendered diff line closest to startLine
         let bestLineEl: Element | null = null;
-        let bestDist = Number.POSITIVE_INFINITY;
+        let bestScore = Number.POSITIVE_INFINITY;
         for (const el of lineNodes) {
           const n = Number(el.getAttribute("data-line"));
           if (!Number.isFinite(n)) continue;
-          const dist = Math.abs(n - targetLine);
-          if (dist < bestDist) {
-            bestDist = dist;
+          const score = Math.abs(n - targetLine) + getSidePenalty(el);
+          if (score < bestScore) {
+            bestScore = score;
             bestLineEl = el;
           }
         }
@@ -445,13 +491,43 @@ export function DiffReview({
         }
       }
 
-      if (targetEl && typeof targetEl.scrollIntoView === "function") {
-        targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
+      if (!foundAnyLines && attempts < MAX_ATTEMPTS) {
+        attempts += 1;
+        rafId = window.requestAnimationFrame(tryScroll);
+        return;
       }
-    });
 
-    return () => window.cancelAnimationFrame(rafId);
-  }, [jumpRequest, filePath, diffLoading, diffData]);
+      if (targetEl && typeof targetEl.scrollIntoView === "function") {
+        const sameFile = lastScrolledFileRef.current === filePath;
+        lastScrolledFileRef.current = filePath;
+        targetEl.scrollIntoView({
+          block: "center",
+          behavior: sameFile ? "smooth" : "instant",
+        });
+        if (typeof targetEl.animate === "function") {
+          const flashBg =
+            theme === "dark"
+              ? "rgba(87, 194, 136, 0.28)"
+              : "rgba(31, 111, 74, 0.18)";
+          targetEl.animate(
+            [
+              { backgroundColor: flashBg, outline: `1px solid ${flashBg}` },
+              { backgroundColor: flashBg, outline: `1px solid ${flashBg}`, offset: 0.35 },
+              { backgroundColor: "transparent", outline: "1px solid transparent" },
+            ],
+            { duration: 1200, easing: "ease-out" },
+          );
+        }
+      }
+    };
+
+    rafId = window.requestAnimationFrame(tryScroll);
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [jumpRequest, filePath, diffLoading, diffData, theme]);
 
   const handlePresetLastCommit = useCallback(() => {
     const latest = commitRevisions[0];
@@ -470,9 +546,12 @@ export function DiffReview({
 
   const hasAnyPreset = snapshotRevId !== null || isGitRepo;
 
+  const openComposerRef = useRef(openComposerForSelection);
+  openComposerRef.current = openComposerForSelection;
+
   const diffOptions = useMemo(
     () => ({
-      theme: { dark: "pierre-dark", light: "pierre-light" } as const,
+      theme: DIFF_THEMES,
       themeType: theme,
       diffStyle,
       overflow: overflowMode,
@@ -482,13 +561,13 @@ export function DiffReview({
       enableLineSelection: true,
       enableGutterUtility: true,
       onGutterUtilityClick: (range: SelectedLineRange) => {
-        openComposerForSelection(range);
+        openComposerRef.current(range);
       },
       onLineSelected: (range: SelectedLineRange | null) => {
         setSelectedLines(range);
       },
     }),
-    [theme, diffStyle, overflowMode, openComposerForSelection],
+    [theme, diffStyle, overflowMode],
   );
 
   const renderAnnotation = useCallback(
@@ -600,13 +679,6 @@ export function DiffReview({
     },
     [composerBody, activeCommentId, handleSubmitDiffComment, onDeleteComment, onSelectComment],
   );
-
-  const isIdentical =
-    diffData != null &&
-    !diffData.isBinary &&
-    (effectiveOldContent ?? "") === (effectiveNewContent ?? "") &&
-    effectiveOldContent !== null &&
-    effectiveNewContent !== null;
 
   const isLineEndingOnlyChange =
     isIdentical &&
@@ -859,7 +931,7 @@ export function DiffReview({
             <p className="tx-empty-title">No changed files</p>
             <p className="tx-empty-sub">Pick another range or view all files.</p>
           </div>
-        ) : diffLoading ? (
+        ) : diffLoading && !diffData ? (
           <div className="tx-empty-state">
             <p className="tx-empty-sub">Loading diff…</p>
           </div>
@@ -909,38 +981,19 @@ export function DiffReview({
               Edit current file
             </button>
           </div>
-        ) : (
-          <div className="tx-diff-container">
-            {oldFile !== null && newFile !== null ? (
-              <MultiFileDiff
-                oldFile={oldFile}
-                newFile={newFile}
-                options={diffOptions}
-                lineAnnotations={lineAnnotations}
-                selectedLines={selectedLines}
-                renderAnnotation={renderAnnotation}
-              />
-            ) : oldFile === null && newFile !== null ? (
-              <MultiFileDiff
-                oldFile={null}
-                newFile={newFile}
-                options={diffOptions}
-                lineAnnotations={lineAnnotations}
-                selectedLines={selectedLines}
-                renderAnnotation={renderAnnotation}
-              />
-            ) : oldFile !== null && newFile === null ? (
-              <MultiFileDiff
-                oldFile={oldFile}
-                newFile={null}
-                options={diffOptions}
-                lineAnnotations={lineAnnotations}
-                selectedLines={selectedLines}
-                renderAnnotation={renderAnnotation}
-              />
-            ) : null}
+        ) : parsedFileDiff ? (
+          <div
+            className={`tx-diff-container ${diffLoading && diffData.path !== filePath ? "is-loading" : ""}`}
+          >
+            <FileDiff
+              fileDiff={parsedFileDiff}
+              options={diffOptions}
+              lineAnnotations={lineAnnotations}
+              selectedLines={selectedLines}
+              renderAnnotation={renderAnnotation}
+            />
           </div>
-        )}
+        ) : null}
       </div>
     </section>
   );

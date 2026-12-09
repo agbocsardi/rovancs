@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { SessionMode } from "../shared/types.js";
+import type { CommentRepliesMap, SessionMode } from "../shared/types.js";
 import {
   extractTrainingPairs,
   formatArchiveDigest,
@@ -18,6 +18,7 @@ import {
 } from "./archive.js";
 import { detectGitTopLevel } from "./history.js";
 import { startMcpServer } from "./mcp.js";
+import { CommentRepliesSchema } from "./replySites.js";
 import { startSessionServer } from "./server.js";
 import {
   formatThemeGuide,
@@ -79,6 +80,7 @@ Options:
                       Base review diff on a prior rovancs session snapshot
   --replies <json|@path>
                       JSON object mapping prior comment IDs (e.g. c1) to replies
+                      (string or {"reply": "...", "match": {...}, "locations": [...]})
   --resume            Resume the last paused session for this workspace
   --port <n>          Port to listen on (default: ephemeral)
   --no-open           Do not automatically open the browser
@@ -904,7 +906,7 @@ const MAX_REPLIES_FILE_BYTES = 1024 * 1024; // 1 MiB
 
 async function parseCommentRepliesArg(
   raw: string,
-): Promise<Record<string, string>> {
+): Promise<CommentRepliesMap> {
   let jsonText: string;
   if (raw.startsWith("@")) {
     const filePath = raw.slice(1).trim();
@@ -936,20 +938,19 @@ async function parseCommentRepliesArg(
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(
-      'Invalid --replies value: expected a JSON object mapping comment IDs to strings (e.g. \'{"c1":"Fixed"}\')',
+      'Invalid --replies value: expected a JSON object mapping comment IDs to strings or { reply, match?, locations? } objects (e.g. \'{"c1":"Fixed"}\')',
     );
   }
 
-  const replies: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    if (typeof value !== "string") {
-      throw new Error(
-        `Invalid --replies value for "${key}": expected a string`,
-      );
-    }
-    replies[key] = value;
+  const validated = CommentRepliesSchema.safeParse(parsed);
+  if (!validated.success) {
+    const issue = validated.error.issues[0];
+    const where = issue?.path?.length ? ` at "${issue.path.join(".")}"` : "";
+    throw new Error(
+      `Invalid --replies value${where}: ${issue?.message ?? validated.error.message}`,
+    );
   }
-  return replies;
+  return validated.data;
 }
 
 async function main(): Promise<void> {

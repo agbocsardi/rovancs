@@ -11,6 +11,7 @@ import {
   reanchorWorkingLineComment,
 } from "../shared/lineAnchor.js";
 import type {
+  CommentRepliesMap,
   DiffFileResponse,
   DocumentState,
   FileChangeStatus,
@@ -51,6 +52,7 @@ import {
   withWorkspaceDraftLock,
   type PreparedPausedDraft,
 } from "./drafts.js";
+import { resolvePriorCommentSites } from "./replySites.js";
 import { buildSessionResult } from "./report.js";
 import {
   buildPriorSessionContext,
@@ -171,7 +173,7 @@ export interface SessionOptions {
   fromRev?: string;
   toRev?: string;
   fromSession?: string;
-  commentReplies?: Record<string, string>;
+  commentReplies?: CommentRepliesMap;
   resume?: boolean;
   port?: number;
   openBrowser?: boolean;
@@ -614,7 +616,7 @@ export async function startSessionServer(
   }
 
   let effectiveMode: SessionMode = resumedDraft ? resumedDraft.mode : options.mode;
-  let effectiveCommentReplies: Record<string, string> | undefined = options.commentReplies;
+  let effectiveCommentReplies: CommentRepliesMap | undefined = options.commentReplies;
   const effectiveRequestedFiles =
     options.files && options.files.length > 0
       ? options.files
@@ -800,6 +802,27 @@ export async function startSessionServer(
     );
   }
 
+  if (priorSession && effectiveCommentReplies) {
+    const siteDiffToRev =
+      defaults.defaultToRev === priorSession.snapshotRev
+        ? WORKING_REV
+        : defaults.defaultToRev;
+    try {
+      await resolvePriorCommentSites(
+        priorSession,
+        effectiveCommentReplies,
+        history,
+        siteDiffToRev,
+      );
+    } catch (err) {
+      console.error(
+        `rovancs warning: could not resolve multi-location reply sites: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
   if (
     resumedDraft &&
     !resumeWarning &&
@@ -827,6 +850,80 @@ export async function startSessionServer(
   const savedWriteState = new Map<string, SavedWriteRecord>();
   let settled = false;
   let boundPort = 0;
+
+  // Bounded session caches to keep rapid file switching & prefetching snappy
+  const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+  const isImmutableRev = (rev: string): boolean =>
+    isSnapshotRev(rev) || rev === EMPTY_REV || FULL_COMMIT_SHA_RE.test(rev);
+
+  const CHANGED_FILES_TTL_MS = 2_000;
+  const changedFilesCache = new Map<
+    string,
+    { files: TreeFileEntry[]; expiresAt: number }
+  >();
+  const changedFilesInFlight = new Map<string, Promise<TreeFileEntry[]>>();
+
+  const listChangedFilesCached = async (
+    fromRev: string,
+    toRev: string,
+  ): Promise<TreeFileEntry[]> => {
+    const key = `${fromRev}\0${toRev}`;
+    const now = Date.now();
+    const cached = changedFilesCache.get(key);
+    if (cached && cached.expiresAt > now) {
+      return cached.files;
+    }
+    const pending = changedFilesInFlight.get(key);
+    if (pending) return pending;
+
+    const promise = history
+      .listChangedFiles(fromRev, toRev)
+      .then((files) => {
+        const immutable = isImmutableRev(fromRev) && isImmutableRev(toRev);
+        changedFilesCache.set(key, {
+          files,
+          expiresAt: immutable ? Number.POSITIVE_INFINITY : Date.now() + CHANGED_FILES_TTL_MS,
+        });
+        return files;
+      })
+      .finally(() => {
+        changedFilesInFlight.delete(key);
+      });
+    changedFilesInFlight.set(key, promise);
+    return promise;
+  };
+
+  const MAX_IMMUTABLE_FILE_CACHE = 150;
+  const MAX_IMMUTABLE_FILE_BYTES = 1024 * 1024;
+  const immutableRevFileCache = new Map<string, FileReadResult>();
+
+  const readFileAtRevCached = async (
+    relPath: string,
+    rev: string,
+  ): Promise<FileReadResult> => {
+    if (!isImmutableRev(rev)) {
+      return history.readFileStatusAtRevision(relPath, rev);
+    }
+    const key = `${rev}\0${relPath}`;
+    const cached = immutableRevFileCache.get(key);
+    if (cached) {
+      immutableRevFileCache.delete(key);
+      immutableRevFileCache.set(key, cached);
+      return cached;
+    }
+    const result = await history.readFileStatusAtRevision(relPath, rev);
+    const shouldCache =
+      result.kind !== "text" ||
+      Buffer.byteLength(result.content, "utf8") <= MAX_IMMUTABLE_FILE_BYTES;
+    if (shouldCache) {
+      immutableRevFileCache.set(key, result);
+      if (immutableRevFileCache.size > MAX_IMMUTABLE_FILE_CACHE) {
+        const oldest = immutableRevFileCache.keys().next().value;
+        if (oldest !== undefined) immutableRevFileCache.delete(oldest);
+      }
+    }
+    return result;
+  };
 
   const utf8StrictDecoder = new TextDecoder("utf-8", {
     fatal: true,
@@ -1191,7 +1288,7 @@ export async function startSessionServer(
         const fromRev =
           reqUrl.searchParams.get("from") || defaults.defaultFromRev;
         const toRev = reqUrl.searchParams.get("to") || defaults.defaultToRev;
-        const files = await history.listChangedFiles(fromRev, toRev);
+        const files = await listChangedFilesCached(fromRev, toRev);
         const payload: RevisionDiffSummary = {
           fromRev,
           toRev,
@@ -1232,7 +1329,7 @@ export async function startSessionServer(
         // Snapshot diffs never synthesize rename oldPaths, so skip scanning all files on every single-file diff click.
         let resolvedListed: TreeFileEntry | undefined;
         if (!usesSnapshot) {
-          const changed = await history.listChangedFiles(fromRev, toRev);
+          const changed = await listChangedFilesCached(fromRev, toRev);
           resolvedListed =
             changed.find((c) => c.path === lexicalRelPath) ??
             (workingSafeRel
@@ -1257,7 +1354,7 @@ export async function startSessionServer(
               throw err;
             }
           }
-          return history.readFileStatusAtRevision(relPath, rev);
+          return readFileAtRevCached(relPath, rev);
         };
 
         const [oldResult, newResult] = await Promise.all([
@@ -1354,6 +1451,7 @@ export async function startSessionServer(
 
           const savedPaths: string[] = [];
           const reconciledContents: Record<string, string> = Object.create(null);
+          changedFilesCache.clear();
           for (const edit of validated.normalizedEdits) {
             const safe = validated.editSafes.get(edit.path)!;
             const baseline = baselines.get(edit.path) ?? "";

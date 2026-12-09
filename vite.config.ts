@@ -10,6 +10,9 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
   },
+  worker: {
+    format: "es",
+  },
   server: {
     port: 5173,
     proxy: {

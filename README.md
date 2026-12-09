@@ -66,11 +66,11 @@ Whenever you finish a session (**Send** or **Done**), `rovancs` saves a lightwei
 
 ```bash
 rovancs review --from-session latest \
-  --replies '{"c1":"Anchored the contrast in §3.2","c2":"Restored character-span anchor phrasing"}'
+  --replies '{"c1":"Anchored the contrast in §3.2","c2":{"reply":"Removed em dashes throughout","match":{"removed":"—"}}}'
 ```
 
 - **Strict turn isolation:** `rovancs` diffs `snapshot:<id> → working`, showing *only* what the agent changed since you clicked **Send**—even in a dirty git tree or a non-git folder.
-- **Comment verification:** the sidebar splits into **Notes** / **Open** / **✓** tabs — **Open** lists each unverified `[cN]` comment alongside the agent's reply with click-to-jump directly to the passage, and ticking a checkbox moves it into **✓** (verified) so **Open** always stays focused on what's left.
+- **Comment verification & multi-site stepping:** the sidebar splits into **Notes** / **Open** / **✓** tabs — **Open** lists each unverified `[cN]` comment alongside the agent's reply with click-to-jump directly to the passage, and ticking a checkbox moves it into **✓** (verified) so **Open** always stays focused on what's left. When a reply includes a diff `match` rule (e.g. `{ "removed": "—" }`) or explicit `locations`, the card adds a `‹ 1 / N ›` stepper so you can cycle through every occurrence across files before checking it off.
 
 ## Quick Start
 

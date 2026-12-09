@@ -5,11 +5,13 @@ import path from "node:path";
 import { z } from "zod";
 import type {
   CommentItem,
+  CommentRepliesMap,
   PausedSessionDraft,
   SessionMode,
 } from "../shared/types.js";
 import { getDefaultDataDir } from "./archive.js";
 import { resolveLexicalRelPath } from "./history.js";
+import { CommentRepliesSchema, sanitizeCommentReplies } from "./replySites.js";
 
 export const MAX_DRAFT_JSON_BYTES = 4 * 1024 * 1024; // 4 MiB cap on paused draft files
 
@@ -81,7 +83,7 @@ const PausedSessionDraftSchema = z.object({
   fromRev: z.string().min(1).max(128),
   toRev: z.string().min(1).max(128),
   fromSession: z.string().min(1).max(128).optional(),
-  commentReplies: z.record(z.string(), z.string()).optional(),
+  commentReplies: CommentRepliesSchema.optional(),
   comments: z.array(PausedCommentItemSchema),
   generalNote: z.string().optional(),
   verifiedPriorIds: z.array(z.string().min(1)),
@@ -96,7 +98,7 @@ export interface SavePausedDraftInput {
   fromRev: string;
   toRev: string;
   fromSession?: string;
-  commentReplies?: Record<string, string>;
+  commentReplies?: CommentRepliesMap;
   comments: CommentItem[];
   generalNote?: string;
   verifiedPriorIds: string[];
@@ -481,21 +483,6 @@ async function readDraftFileBounded(
   } finally {
     await handle?.close().catch(() => {});
   }
-}
-
-function sanitizeCommentReplies(
-  replies: Record<string, string> | undefined,
-): Record<string, string> | undefined {
-  if (!replies) return undefined;
-  const cleaned: Record<string, string> = {};
-  for (const [k, v] of Object.entries(replies)) {
-    const key = k.trim();
-    const val = v.trim();
-    if (key && val) {
-      cleaned[key] = val;
-    }
-  }
-  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
 }
 
 function sanitizeDraftRelPaths(draft: PausedSessionDraft): PausedSessionDraft | null {

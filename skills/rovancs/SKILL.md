@@ -33,7 +33,9 @@ If `rovancs_open` or `rovancs_review` (or `mcp__rovancs__rovancs_open` / `mcp__r
   - `fromRev` (`string`, optional): base revision (commit hash, `HEAD`, `HEAD~1`, `staged`, `EMPTY`, or `snapshot:<id>`).
   - `toRev` (`string`, optional, default `working`): target revision.
   - `fromSession` (`string`, optional): prior rovancs session snapshot ID (from `Session:` in a prior report) or `"latest"` to diff strictly what changed since that session ended.
-  - `commentReplies` (`Record<string, string>`, optional): map from prior comment IDs (e.g. `{ "c1": "Tightened claim and kept citation" }`) to brief notes explaining how each prior comment was addressed.
+  - `commentReplies` (`Record<string, string | { reply, match?, locations? }>`, optional): map from prior comment IDs (e.g. `{ "c1": "Tightened claim and kept citation" }`) to brief notes explaining how each prior comment was addressed. When a single comment caused edits in multiple places across the document, pass an object so the user gets a `‹ 1 / N ›` stepper to verify every site:
+    - For global word/punctuation sweeps: `{ "reply": "Removed em dashes throughout", "match": { "removed": "—" } }` (`match` supports `removed`, `added`, `regex`, `caseSensitive`, and optional `files` filter; `rovancs` scans the turn diff automatically).
+    - For semantic multi-spot edits: `{ "reply": "Cut passive hedging", "locations": [{ "file": "sections/intro.tex", "line": 42, "quote": "we demonstrate" }] }`.
   - `resume` (`boolean`, optional): resume the last paused rovancs session in this workspace (restoring mode, revision range, prior session replies, draft comments, note, and verified checkboxes).
   - `files` (`string[]`, optional): file paths to focus in the review.
   - `openBrowser` (`boolean`, optional, default `true`): whether to automatically open the browser.
@@ -41,7 +43,7 @@ If `rovancs_open` or `rovancs_review` (or `mcp__rovancs__rovancs_open` / `mcp__r
 ### Reviewing a single agent turn
 
 - **Do not rely on `fromRev: "HEAD"` in a dirty tree:** `HEAD` diffs against the last git commit, which bundles all earlier uncommitted edits together with your latest changes.
-- **Diff from the prior session snapshot:** after acting on a rovancs report, open the follow-up review with `fromSession: "<id>"` (the `Session:` ID printed in the prior report, or `"latest"`) and optional `commentReplies: { "c1": "..." }` keyed by the `[c1]`, `[c2]` tags from that report. The user sees strictly what changed since they clicked Send alongside their original comments and your replies.
+- **Diff from the prior session snapshot:** after acting on a rovancs report, open the follow-up review with `fromSession: "<id>"` (the `Session:` ID printed in the prior report, or `"latest"`) and optional `commentReplies: { "c1": "..." }` keyed by the `[c1]`, `[c2]` tags from that report. For comments that applied globally or across multiple spots (e.g. banning a word or removing em dashes everywhere), pass `{ reply, match: { removed: "..." } }` or `{ reply, locations: [...] }` so the user can step through every affected hunk from that comment card. The user sees strictly what changed since they clicked Send alongside their original comments and your replies.
 - **Dirty tree with no prior session:** if no prior rovancs session snapshot exists and the working tree already has uncommitted changes, ask the user whether to commit first rather than blindly diffing from `HEAD`.
 - **Embedded browser preview panels (e.g., T3 Code preview pane):** because MCP tools block until the session finishes, launch the CLI with `rovancs review ... --no-open` in the background when you need to capture the `http://127.0.0.1:<port>/?session=...` URL immediately for an embedded preview pane.
 

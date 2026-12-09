@@ -5,6 +5,7 @@ import path from "node:path";
 import type {
   CommentAnchor,
   CommentItem,
+  CommentRepliesMap,
   PriorCommentItem,
   PriorSessionContext,
   RevisionRef,
@@ -22,6 +23,7 @@ import {
   type FileReadResult,
   type HistoryProvider,
 } from "./history.js";
+import { getCommentReplyEntry, getCommentReplyText } from "./replySites.js";
 import { assignCommentRefIds } from "./report.js";
 
 export const SNAPSHOT_REV_PREFIX = "snapshot:";
@@ -708,21 +710,11 @@ export async function loadSessionSnapshot(
 
 export function buildPriorSessionContext(
   snapshot: SessionSnapshot,
-  commentReplies?: Record<string, string>,
+  commentReplies?: CommentRepliesMap,
 ): PriorSessionContext {
   const comments: PriorCommentItem[] = snapshot.comments.map((c) => {
-    let trimmedReply = "";
-    if (commentReplies) {
-      const byRef = Object.prototype.hasOwnProperty.call(commentReplies, c.refId)
-        ? commentReplies[c.refId]
-        : undefined;
-      const byId = Object.prototype.hasOwnProperty.call(commentReplies, c.id)
-        ? commentReplies[c.id]
-        : undefined;
-      const refTrimmed = typeof byRef === "string" ? byRef.trim() : "";
-      const idTrimmed = typeof byId === "string" ? byId.trim() : "";
-      trimmedReply = refTrimmed || idTrimmed;
-    }
+    const entry = getCommentReplyEntry(commentReplies, c.refId, c.id);
+    const trimmedReply = getCommentReplyText(entry);
 
     return {
       refId: c.refId,

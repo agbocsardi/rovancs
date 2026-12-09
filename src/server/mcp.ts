@@ -11,6 +11,7 @@ import type {
 import { z } from "zod";
 import type { SessionResult } from "../shared/types.js";
 import { detectGitTopLevel } from "./history.js";
+import { CommentRepliesSchema } from "./replySites.js";
 import { startSessionServer, type SessionOptions } from "./server.js";
 
 const PROGRESS_HEARTBEAT_MS = 15_000;
@@ -265,12 +266,9 @@ export async function startMcpServer(): Promise<void> {
           .describe(
             'Prior rovancs session snapshot ID (from "Session:" in a prior report) or "latest" to diff only changes since that session ended.',
           ),
-        commentReplies: z
-          .record(z.string(), z.string())
-          .optional()
-          .describe(
-            'Optional map from prior comment reference IDs (e.g. "c1", "c2") to brief agent notes explaining how each comment was addressed.',
-          ),
+        commentReplies: CommentRepliesSchema.optional().describe(
+          'Optional map from prior comment IDs (e.g. "c1", "c2") to either a brief reply string or an object `{ reply, match?, locations? }` when a comment caused edits in multiple places so the user can cycle through every occurrence. Use `match: { removed, added?, regex?, caseSensitive?, files? }` for global word/punctuation sweeps (e.g. `{ reply: "Removed em dashes", match: { removed: "—" } }`) and `locations: [{ file, line, endLine?, quote?, side? }]` for semantic multi-spot edits.',
+        ),
         resume: z
           .boolean()
           .optional()

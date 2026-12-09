@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   CommentItem,
   PriorCommentItem,
+  PriorCommentSite,
   PriorSessionContext,
 } from "../../shared/types.js";
 import { formatLineRange, sliceStartSafe } from "../lib/anchors.js";
@@ -9,6 +10,12 @@ import { formatLineRange, sliceStartSafe } from "../lib/anchors.js";
 function getFileBasename(filePath: string): string {
   const idx = filePath.lastIndexOf("/");
   return idx >= 0 ? filePath.slice(idx + 1) : filePath;
+}
+
+function formatSiteLineRange(site: PriorCommentSite): string {
+  return site.startLine === site.endLine
+    ? `L${site.startLine}`
+    : `L${site.startLine}–L${site.endLine}`;
 }
 
 function formatShortRevBadge(revId: string): string {
@@ -27,7 +34,7 @@ export interface CommentsPanelProps {
   generalNote: string;
   onChangeGeneralNote: (note: string) => void;
   onJumpToComment: (comment: CommentItem) => void;
-  onJumpToPriorComment?: (item: PriorCommentItem) => void;
+  onJumpToPriorComment?: (item: PriorCommentItem, site?: PriorCommentSite) => void;
   onUpdateComment: (commentId: string, nextBody: string) => void;
   onDeleteComment: (commentId: string) => void;
   onDirtyInlineEditChange?: (dirty: boolean) => void;
@@ -70,6 +77,8 @@ export function CommentsPanel({
   const [filterScope, setFilterScope] = useState<"all" | "current">("all");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
+  const [activePriorId, setActivePriorId] = useState<string | null>(null);
+  const [siteIndexByPriorId, setSiteIndexByPriorId] = useState<Record<string, number>>({});
 
   useEffect(() => {
     if (editingId === null) {
@@ -99,6 +108,8 @@ export function CommentsPanel({
   useEffect(() => {
     if (priorSession?.sessionId !== prevPriorSessionIdRef.current) {
       prevPriorSessionIdRef.current = priorSession?.sessionId;
+      setActivePriorId(null);
+      setSiteIndexByPriorId({});
       if (priorSession && priorSession.comments.length > 0 && comments.length === 0) {
         setActiveTab("open");
       } else if (!hasPrior) {
@@ -167,6 +178,22 @@ export function CommentsPanel({
   const startEditing = (comment: CommentItem) => {
     setEditingId(comment.id);
     setEditingDraft(comment.body);
+  };
+
+  const jumpToPriorSite = (item: PriorCommentItem, requestedIdx?: number) => {
+    const sites =
+      item.appliedSites && item.appliedSites.length > 1 ? item.appliedSites : null;
+    setActivePriorId(item.id);
+    if (!sites) {
+      onJumpToPriorComment?.(item);
+      return;
+    }
+    const rawIdx = requestedIdx ?? siteIndexByPriorId[item.id] ?? 0;
+    const nextIdx = ((rawIdx % sites.length) + sites.length) % sites.length;
+    setSiteIndexByPriorId((prev) =>
+      prev[item.id] === nextIdx ? prev : { ...prev, [item.id]: nextIdx },
+    );
+    onJumpToPriorComment?.(item, sites[nextIdx]);
   };
 
   const commitEdit = (commentId: string) => {
@@ -355,13 +382,23 @@ export function CommentsPanel({
             ) : (
               visiblePriorComments.map((item) => {
                 const isVerified = verifiedIds.has(item.id);
+                const isActivePrior = activePriorId === item.id;
                 const basename = getFileBasename(item.filePath);
+                const sites =
+                  item.appliedSites && item.appliedSites.length > 1
+                    ? item.appliedSites
+                    : null;
+                const storedIdx = siteIndexByPriorId[item.id] ?? 0;
+                const currentSiteIdx = sites
+                  ? Math.min(Math.max(0, storedIdx), sites.length - 1)
+                  : 0;
+                const currentSite = sites ? sites[currentSiteIdx]! : null;
 
                 return (
                   <article
                     key={item.id}
-                    className={`tx-comment-card tx-prior-card ${isVerified ? "is-verified" : ""}`}
-                    onClick={() => onJumpToPriorComment?.(item)}
+                    className={`tx-comment-card tx-prior-card ${isVerified ? "is-verified" : ""} ${isActivePrior ? "is-active" : ""}`}
+                    onClick={() => jumpToPriorSite(item)}
                   >
                     <div className="tx-prior-card-top">
                       <input
@@ -414,10 +451,78 @@ export function CommentsPanel({
 
                     <p className="tx-comment-card-body tx-prior-body">{item.body}</p>
 
-                    {item.agentReply && (
+                    {(item.agentReply || (sites && currentSite)) && (
                       <div className="tx-prior-reply">
                         <span className="tx-prior-reply-label">Agent</span>
-                        <p className="tx-prior-reply-body">{item.agentReply}</p>
+                        {item.agentReply && (
+                          <p className="tx-prior-reply-body">{item.agentReply}</p>
+                        )}
+                        {sites && currentSite && (
+                          <div
+                            className="tx-prior-sites"
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => {
+                              if (e.key === "ArrowLeft") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                jumpToPriorSite(item, currentSiteIdx - 1);
+                              } else if (e.key === "ArrowRight") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                jumpToPriorSite(item, currentSiteIdx + 1);
+                              }
+                            }}
+                          >
+                            <div
+                              className="tx-prior-stepper"
+                              role="group"
+                              aria-label={`Edit occurrences for ${item.refId}`}
+                            >
+                              <button
+                                type="button"
+                                className="tx-prior-step-btn"
+                                onClick={() => jumpToPriorSite(item, currentSiteIdx - 1)}
+                                title="Previous occurrence (←)"
+                                aria-label={`Previous occurrence for ${item.refId}`}
+                              >
+                                ‹
+                              </button>
+                              <span className="tx-prior-step-count" aria-live="polite">
+                                {currentSiteIdx + 1} / {sites.length}
+                              </span>
+                              <button
+                                type="button"
+                                className="tx-prior-step-btn"
+                                onClick={() => jumpToPriorSite(item, currentSiteIdx + 1)}
+                                title="Next occurrence (→)"
+                                aria-label={`Next occurrence for ${item.refId}`}
+                              >
+                                ›
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              className="tx-prior-site-loc"
+                              onClick={() => jumpToPriorSite(item, currentSiteIdx)}
+                              title={
+                                currentSite.isOriginal
+                                  ? `Original comment location: ${currentSite.filePath} ${formatSiteLineRange(currentSite)}`
+                                  : `${currentSite.filePath} ${formatSiteLineRange(currentSite)}`
+                              }
+                            >
+                              {currentSite.isOriginal ? (
+                                <span className="tx-prior-site-origin">origin</span>
+                              ) : currentSite.filePath !== item.filePath ? (
+                                <span className="tx-prior-site-file">
+                                  {getFileBasename(currentSite.filePath)}
+                                </span>
+                              ) : null}
+                              <span className="tx-prior-site-line">
+                                {formatSiteLineRange(currentSite)}
+                              </span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </article>

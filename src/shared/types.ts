@@ -63,6 +63,53 @@ export interface CommentItem {
   createdAt: string;
 }
 
+export interface CommentReplyMatch {
+  /** Match deleted/old lines in the diff containing this text (or regex when `regex: true`). */
+  removed?: string;
+  /** Match added/new lines in the diff containing this text (or regex when `regex: true`). */
+  added?: string;
+  /** Interpret `removed` / `added` as a regular expression (default: false, literal substring). */
+  regex?: boolean;
+  /** Case-sensitive matching (default: false). */
+  caseSensitive?: boolean;
+  /** Optional relative file paths or directory prefixes to restrict matching. */
+  files?: string[];
+}
+
+export interface CommentReplyLocation {
+  /** Workspace-relative file path. */
+  file: string;
+  /** 1-based starting line number (in the new file by default, or old file if side === "deletions"). */
+  line: number;
+  /** Optional 1-based ending line number. */
+  endLine?: number;
+  /** Optional short snippet to help snap/locate the exact line even if line numbers drifted. */
+  quote?: string;
+  /** Optional diff side hint. */
+  side?: "additions" | "deletions";
+}
+
+export interface StructuredCommentReply {
+  reply: string;
+  /** Scan the diff for all hunks matching a removed/added pattern. */
+  match?: CommentReplyMatch;
+  /** Explicit additional edit locations (useful for semantic/non-lexical sweeps). */
+  locations?: CommentReplyLocation[];
+}
+
+export type CommentReplyInput = string | StructuredCommentReply;
+export type CommentRepliesMap = Record<string, CommentReplyInput>;
+
+export interface PriorCommentSite {
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  quote?: string;
+  side?: "additions" | "deletions";
+  /** True for the comment's original anchor location. */
+  isOriginal?: boolean;
+}
+
 export interface PriorCommentItem {
   refId: string;
   id: string;
@@ -71,6 +118,12 @@ export interface PriorCommentItem {
   anchor: CommentAnchor;
   createdAt: string;
   agentReply?: string;
+  /**
+   * Resolved edit locations for this comment when the reply spans multiple
+   * sites (original anchor first, followed by additional matched or
+   * agent-reported sites). Omitted when only the original anchor exists.
+   */
+  appliedSites?: PriorCommentSite[];
 }
 
 export interface PriorSessionContext {
@@ -94,7 +147,7 @@ export interface PausedSessionDraft {
   fromRev: string;
   toRev: string;
   fromSession?: string;
-  commentReplies?: Record<string, string>;
+  commentReplies?: CommentRepliesMap;
   comments: CommentItem[];
   generalNote?: string;
   verifiedPriorIds: string[];
